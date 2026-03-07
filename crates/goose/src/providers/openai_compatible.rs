@@ -78,7 +78,17 @@ impl Provider for OpenAiCompatibleProvider {
             .response_get(None, "models")
             .await
             .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
-        let json = handle_response_openai_compat(response).await?;
+        let json = match handle_response_openai_compat(response).await {
+            Ok(json) => json,
+            Err(ProviderError::RequestFailed(msg)) => {
+                tracing::warn!(
+                    "Models endpoint returned an unusable response ({}); treating as no available models",
+                    msg
+                );
+                return Ok(vec![]);
+            }
+            Err(e) => return Err(e),
+        };
 
         if let Some(err_obj) = json.get("error") {
             let msg = err_obj
@@ -228,8 +238,17 @@ pub async fn handle_status_openai_compat(response: Response) -> Result<Response,
 pub async fn handle_response_openai_compat(response: Response) -> Result<Value, ProviderError> {
     let response = handle_status_openai_compat(response).await?;
 
-    response.json::<Value>().await.map_err(|e| {
-        ProviderError::RequestFailed(format!("Response body is not valid JSON: {}", e))
+    let body = response.text().await.map_err(|e| {
+        ProviderError::RequestFailed(format!("Failed to read response body: {}", e))
+    })?;
+
+    serde_json::from_str::<Value>(&body).map_err(|e| {
+        let hint = if body.trim_start().starts_with('<') {
+            " (response appears to be HTML — check that the API endpoint URL is correct)"
+        } else {
+            ""
+        };
+        ProviderError::RequestFailed(format!("Response body is not valid JSON{}: {}", hint, e))
     })
 }
 
@@ -316,6 +335,41 @@ mod tests {
         assert_eq!(
             actual, expected_telemetry,
             "Expected {expected_variant}, got error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_supported_models_returns_empty_on_html_response() {
+        use crate::model::ModelConfig;
+        use crate::providers::api_client::{ApiClient, AuthMethod};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<!DOCTYPE html><html><body>Not Found</body></html>")
+                    .append_header("Content-Type", "text/html"),
+            )
+            .mount(&server)
+            .await;
+
+        let api_client = ApiClient::new(server.uri(), AuthMethod::NoAuth).unwrap();
+        let model_config = ModelConfig::new_or_fail("test-model");
+        let provider = OpenAiCompatibleProvider::new(
+            "test".to_string(),
+            api_client,
+            model_config,
+            "".to_string(),
+        );
+
+        let models = provider.fetch_supported_models().await.unwrap();
+        assert!(
+            models.is_empty(),
+            "Expected empty model list when server returns HTML, got: {:?}",
+            models
         );
     }
 }
