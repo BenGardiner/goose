@@ -1322,23 +1322,23 @@ impl SummonClient {
             .and_then(serde_json::Value::as_str);
         let matches_provider =
             |candidate: Option<&str>| candidate.is_none() || candidate == Some(provider_name);
-        let model = recipe_settings
-            .and_then(|settings| settings.goose_model.clone())
-            .filter(|_| {
-                matches_provider(
-                    recipe_settings.and_then(|settings| settings.goose_provider.as_deref()),
-                )
+        let model = params
+            .model
+            .clone()
+            .filter(|_| matches_provider(params.provider.as_deref()))
+            .or_else(|| {
+                recipe_settings
+                    .and_then(|settings| settings.goose_model.clone())
+                    .filter(|_| {
+                        matches_provider(
+                            recipe_settings.and_then(|settings| settings.goose_provider.as_deref()),
+                        )
+                    })
             })
             .or_else(|| {
                 env_model
                     .clone()
                     .filter(|_| matches_provider(env_provider.as_deref()))
-            })
-            .or_else(|| {
-                params
-                    .model
-                    .clone()
-                    .filter(|_| matches_provider(params.provider.as_deref()))
             })
             .or_else(|| {
                 configured_model
@@ -1401,12 +1401,16 @@ impl SummonClient {
         session: &crate::session::Session,
     ) -> Result<(String, oi_kit_providers::model::ModelConfig)> {
         let env_provider = std::env::var("GOOSE_SUBAGENT_PROVIDER").ok();
-        let provider_name = recipe
-            .settings
-            .as_ref()
-            .and_then(|s| s.goose_provider.clone())
+        let provider_name = params
+            .provider
+            .clone()
+            .or_else(|| {
+                recipe
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.goose_provider.clone())
+            })
             .or_else(|| env_provider.clone())
-            .or_else(|| params.provider.clone())
             .or_else(|| {
                 Config::global()
                     .get_param::<String>("GOOSE_SUBAGENT_PROVIDER")
@@ -2766,7 +2770,7 @@ You review code."#;
 
     #[tokio::test]
     #[serial]
-    async fn test_resolve_model_config_env_var_overrides_params_model() {
+    async fn test_resolve_model_config_params_model_overrides_recipe_and_env_var() {
         let _env = env_lock::lock_env([
             ("GOOSE_CONTEXT_LIMIT", None::<&str>),
             ("GOOSE_MAX_TOKENS", None::<&str>),
@@ -2778,18 +2782,58 @@ You review code."#;
             model: Some("params-model".to_string()),
             ..Default::default()
         };
+        let mut recipe = empty_recipe();
+        recipe.settings = Some(crate::recipe::Settings {
+            goose_provider: None,
+            goose_model: Some("recipe-model".to_string()),
+            temperature: None,
+            max_turns: None,
+        });
         let result = client
             .resolve_model_config(
                 &params,
-                &empty_recipe(),
+                &recipe,
                 &session_with(parent_config()),
                 PROVIDER,
                 None,
             )
             .expect("resolve_model_config");
         assert_eq!(
-            result.model_name, OVERRIDE_MODEL,
-            "GOOSE_SUBAGENT_MODEL must take priority over params.model"
+            result.model_name, "params-model",
+            "params.model must take priority over recipe settings and GOOSE_SUBAGENT_MODEL"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_resolve_provider_config_params_provider_overrides_recipe_and_env_var() {
+        let _env = env_lock::lock_env([
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+            ("GOOSE_SUBAGENT_PROVIDER", Some("openai")),
+            ("GOOSE_SUBAGENT_MODEL", None::<&str>),
+            ("ANTHROPIC_API_KEY", Some("test-key")),
+        ]);
+
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let mut recipe = empty_recipe();
+        recipe.settings = Some(crate::recipe::Settings {
+            goose_provider: Some("openai".to_string()),
+            goose_model: None,
+            temperature: None,
+            max_turns: None,
+        });
+        let params = DelegateParams {
+            provider: Some(PROVIDER.to_string()),
+            ..Default::default()
+        };
+        let (provider_name, _) = client
+            .resolve_provider_config(&params, &recipe, &session_with(parent_config()))
+            .await
+            .expect("resolve_provider_config");
+        assert_eq!(
+            provider_name, PROVIDER,
+            "params.provider must take priority over recipe settings and GOOSE_SUBAGENT_PROVIDER"
         );
     }
 
