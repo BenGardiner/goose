@@ -108,6 +108,7 @@ impl From<RecipeSettingsDto> for Settings {
             goose_model: dto.goose_model,
             temperature: dto.temperature,
             max_turns: dto.max_turns,
+            compaction_threshold: dto.compaction_threshold,
         }
     }
 }
@@ -119,6 +120,7 @@ impl From<Settings> for RecipeSettingsDto {
             goose_model: settings.goose_model,
             temperature: settings.temperature,
             max_turns: settings.max_turns,
+            compaction_threshold: settings.compaction_threshold,
         }
     }
 }
@@ -532,6 +534,7 @@ mod tests {
                 goose_model: Some("gpt-5".to_string()),
                 temperature: Some(0.2),
                 max_turns: Some(4),
+                compaction_threshold: Some(0.55),
             }),
             activities: Some(vec!["plan".to_string(), "build".to_string()]),
             author: Some(RecipeAuthorDto {
@@ -614,8 +617,16 @@ mod tests {
             Some(HashMap::from([("target".to_string(), "dev".to_string())]))
         );
         assert_eq!(recipe.retry.as_ref().unwrap().max_retries, 2);
+        assert_eq!(
+            recipe.settings.as_ref().unwrap().compaction_threshold,
+            Some(0.55)
+        );
 
         let round_tripped = RecipeDto::try_from(recipe).unwrap();
+        assert_eq!(
+            round_tripped.settings.as_ref().unwrap().compaction_threshold,
+            Some(0.55)
+        );
         let serialized = serde_json::to_value(round_tripped).unwrap();
         assert!(serialized.get("sub_recipes").is_some());
         assert!(serialized.get("subRecipes").is_none());
