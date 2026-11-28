@@ -488,7 +488,10 @@ in {brace handling} and patched it.
     #[test]
     fn renders_markdown_sections() {
         let summary = StructuredSummary::parse(FULL_RESPONSE).unwrap();
-        let rendered = summary.render().expect("should render");
+        let rendered = summary
+            .render()
+            .expect("should render")
+            .replace("\r\n", "\n");
         assert!(rendered.contains("## User Intent"));
         assert!(rendered.contains("- Fix the parser bug"));
         assert!(rendered.contains("### src/parser.rs"));
@@ -509,7 +512,10 @@ in {brace handling} and patched it.
             errors_and_fixes: vec!["None".to_string()],
             ..Default::default()
         };
-        let rendered = summary.render().expect("should render");
+        let rendered = summary
+            .render()
+            .expect("should render")
+            .replace("\r\n", "\n");
         // key_code's longest backtick run is four, so the fence must be five
         assert_eq!(rendered.matches("\n`````\n").count(), 2);
         let errors_heading = rendered.find("## Errors + Fixes").unwrap();
