@@ -19,6 +19,66 @@ _Build agents that run anywhere with oi-kit._
 
 </div>
 
+---
+
+> [!NOTE]
+> ### Ben's Goose Fork & Upstream Staging Repository
+>
+> This repository is a fork of official upstream [block/goose](https://github.com/block/goose) (mirrored under [aaif-goose/goose](https://github.com/aaif-goose/goose)).
+>
+> **Core Purpose:**
+> 1. **Upstream Contribution Staging**: Hosts isolated, atomic feature branches authored in accordance with upstream `CONTRIBUTING.md` policies, ready for sequential upstream submission once corresponding issues reach **Ready**.
+> 2. **Daily Driver Runtime (`dev`)**: Integrates all in-flight performance optimizations, fast micro-compaction, multi-slot speculative KV cache warming, and model delegation into a unified, stable daily driver binary.
+
+### Repository Branch Structure
+
+```
+upstream/main (official aaif-goose/goose)
+  │
+  ├── main (this branch: fork tracking upstream/main with fork documentation)
+  │
+  ├── [Atomic Upstream Feature Branches]
+  │     ├── fix/hints-ancestor-dedup
+  │     │   └── Deduplicates ancestor .goosehints and AGENTS.md during directory traversal,
+  │     │       preventing 50k–90k+ tokens of redundant prompt prefix accumulation.
+  │     │
+  │     ├── fix/summon-delegate-model-override
+  │     │   └── Ensures explicit model and provider parameters in delegate() tool calls
+  │     │       take precedence over parent session defaults.
+  │     │
+  │     ├── feat/recipe-compaction-threshold
+  │     │   └── Adds optional recipe-level compaction_threshold in recipe settings and ACP protocol
+  │     │       to allow workload-specific context management without global env changes.
+  │     │
+  │     ├── feat/tier0-fast-compaction
+  │     │   └── Deterministic Tier-0 tool output masking, /compact --fast, and delta-based token
+  │     │       reconciliation to eliminate local model compaction failure loops (#10402, #8642, #4635).
+  │     │
+  │     └── feat/kv-cache-warmer
+  │         └── Asynchronous multi-slot KV cache prefill and zero-latency hot swap (🫠)
+  │             for multi-slot local inference engines (llama-server / Lemonade).
+  │
+  └── dev (Daily Driver Integration Branch)
+        └── Cleanly merges all atomic feature branches above.
+        └── This is the branch to build and install for daily interactive and fleet operations.
+```
+
+### Daily Driver Build & Installation
+
+To build and run the integrated daily driver binary:
+```bash
+# Check out the integration branch
+git checkout dev
+
+# Build optimized release binary
+cargo build --release --no-default-features --features "code-mode,tree-sitter,aws-providers,telemetry,otel,rustls-tls,live-voice,system-keyring,update,bundled-mcp,scheduler,platform-apps,chat-recall,acp-http,online-model-meta" --bin goose
+
+# Install to user bin (e.g. ~/.local/bin/goose or ~/.local/bin/goose.exe)
+cp target/release/goose ~/.local/bin/goose
+```
+
+---
+
 
 [oi-kit](https://goose-docs.ai/docs/oi-kit/) provides the reusable Rust components for building agents. [goose](https://goose-docs.ai/docs/quickstart) is a complete agent built with oi-kit: use its desktop app or CLI, or make it the agent backend for your own application over ACP.
 
