@@ -1,43 +1,36 @@
 ## Task Context
 - An llm context limit was reached when a user was in a working session with an agent (you)
-- Write a structured summary of the conversation below, leaving out only the most verbose parts
-- Include the user's requests, the work done so far, the technical details, and as much of the original context as possible
-- This will be used to let the user continue the working session
+- Write a **compact, high-density** structured summary of the conversation below so the session can continue seamlessly
 - The summary will be read by an agent (you) on a next exchange to allow for continuation of the session
 
 **Conversation History:**
 {{ messages }}
 
-Cover the whole conversation in order: user goals, methods used, key decisions, files, errors, fixes.
-
-Output exactly one ```json code block and nothing else, matching this schema:
+Output ONLY a single ```json code block and nothing else, matching this schema:
 
 ```json
 {
-  "user_intent": ["every user goal and request, most important first"],
-  "technical_concepts": ["all discussed tools, methods, and concepts"],
+  "user_intent": ["1-line goals, active first (max 5 items)"],
+  "technical_concepts": ["key invariants, architectures, or env details (max 8 short bullets)"],
   "files": [
     {
-      "path": "path of a file that was viewed or edited",
-      "summary": "what was done to it and why",
-      "key_code": "important code, signatures, or diffs from this file (omit if none)"
+      "path": "relative/path.ext:start-end",
+      "summary": "1-line summary of role or edits made"
     }
   ],
-  "errors_and_fixes": ["bugs hit, their resolutions, and user-driven changes"],
-  "problem_solving": ["issues solved or in progress, and key decisions: what was chosen, what was rejected, and why"],
-  "user_messages": ["all user messages, truncating long tool call arguments or results"],
-  "pending_tasks": ["all unresolved user requests, most important first"],
-  "current_work": "active work at summary request time: filenames, code, alignment to latest instruction",
-  "next_step": "include only if it directly continues a user instruction, otherwise omit"
+  "errors_and_fixes": ["exact error string -> concise root cause & fix (max 6 items)"],
+  "problem_solving": ["key decisions made and rejected alternatives (max 6 short bullets)"],
+  "user_messages": ["concise paraphrase of recent active user requests (max 5 items)"],
+  "pending_tasks": ["unresolved tasks in priority order"],
+  "current_work": "exact active task, files, and state right now (<= 3 sentences)",
+  "next_step": "immediate next action if directly continuing a user instruction, else omit"
 }
 ```
 
-Rules for the JSON:
-- The JSON is the only thing kept, so it must be self-contained and include every detail that matters for continuing
-- Order every list from most to least important
-- Every list entry must be a plain string, not a nested object - except `files`, whose entries are objects shaped as shown above
-- Quote error messages, panic text, and failing test output verbatim in `errors_and_fixes` - exact strings including numbers, identifiers, and paths, not paraphrases
-- This summary is used to continue the session, so it is ok to make it much longer than a normal summary you would show to a human: use as much length as the JSON fields need, and keep full output blocks, complete code snippets, and the user's exact wording
-- Do not exclude any information that might be important to continuing a session working with you
-- Omit a field rather than inventing content for it
-- No new ideas unless user confirmed
+Strict Brevity & Pointer Rules:
+- **Hard size budget: keep the entire JSON under 1,200 tokens (~4,500 chars total).**
+- **Pointers, NOT code dumps:** Do NOT paste file contents or `key_code` blocks for code that exists on disk. Record `path:lines` and a 1-line summary; files on disk can be re-read instantly. Only include `key_code` for tiny unsaved formulas/snippets not on disk.
+- **No checkpoint snowballing:** If an earlier `# Conversation Summary` exists above, collapse completed historical work into single `[DONE]` bullets and drop superseded file entries or resolved old errors.
+- **Keep exact identifiers:** Preserve exact file paths, function/symbol names, CLI commands, and verbatim error messages for *active* issues.
+- Every list entry must be a plain string (except `files` entries, which are `{path, summary}` objects). Order every list from most to least important.
+- Omit a field rather than inventing content for it; no new ideas unless user confirmed.

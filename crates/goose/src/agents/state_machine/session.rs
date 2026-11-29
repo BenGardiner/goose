@@ -46,6 +46,9 @@ impl MachineSession for Session {
     fn reported_context_tokens(&self) -> Option<i64> {
         self.usage.total_tokens
     }
+    fn extension_state(&self, key: &str) -> Option<&serde_json::Value> {
+        self.extension_data.extension_states.get(key)
+    }
 }
 
 #[async_trait]
@@ -86,8 +89,42 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                 GooseEffect::CompactConversation(conversation) => {
                     self.save_compacted_conversation(&session.id, conversation)
                         .await?;
+                    let prev_conv = session.conversation.as_ref();
+                    let prev_has_summary = prev_conv
+                        .map(|c| {
+                            c.agent_visible_messages()
+                                .iter()
+                                .any(|m| m.is_compaction_summary())
+                        })
+                        .unwrap_or(false);
+                    let new_has_summary = conversation
+                        .agent_visible_messages()
+                        .iter()
+                        .any(|m| m.is_compaction_summary());
+
+                    let new_msg_usage = usage::estimate_context(conversation).await?;
+                    let updated_usage =
+                        if let Some(prev) = prev_conv.filter(|_| !new_has_summary || prev_has_summary) {
+                            if let Some(prev_total) = session.usage.total_tokens {
+                                let prev_msg_usage = usage::estimate_context(prev).await?;
+                                let prev_tok = prev_msg_usage.total_tokens.unwrap_or(0);
+                                let new_tok = new_msg_usage.total_tokens.unwrap_or(0);
+                                let delta = prev_tok.saturating_sub(new_tok);
+                                let mut adjusted = session.usage;
+                                adjusted.total_tokens = Some(prev_total.saturating_sub(delta));
+                                if let Some(prev_input) = session.usage.input_tokens {
+                                    adjusted.input_tokens = Some(prev_input.saturating_sub(delta));
+                                }
+                                adjusted
+                            } else {
+                                new_msg_usage
+                            }
+                        } else {
+                            new_msg_usage
+                        };
+
                     self.update(&session.id)
-                        .usage(usage::estimate_context(conversation).await?)
+                        .usage(updated_usage)
                         .apply()
                         .await?;
                 }

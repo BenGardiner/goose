@@ -7,6 +7,7 @@ static PROMPTS: Dir = include_dir!("$CARGO_MANIFEST_DIR/src/prompts");
 pub const COMPACTION_TEMPLATE: &str = "compaction.md";
 pub const COMPACTION_SUMMARY_TEMPLATE: &str = "compaction_summary.md";
 pub const COMPACTION_REQUEST_TEMPLATE: &str = "compaction_request.md";
+pub const ROLLING_CHECKPOINT_REQUEST_TEMPLATE: &str = "rolling_checkpoint_request.md";
 
 pub fn builtin_template(name: &str) -> Option<String> {
     PROMPTS
@@ -21,6 +22,7 @@ pub struct Templates {
     pub compaction: String,
     pub summary: String,
     pub request: String,
+    pub rolling_checkpoint_request: String,
 }
 
 impl Default for Templates {
@@ -31,6 +33,8 @@ impl Default for Templates {
                 .expect("builtin compaction summary template"),
             request: builtin_template(COMPACTION_REQUEST_TEMPLATE)
                 .expect("builtin compaction request template"),
+            rolling_checkpoint_request: builtin_template(ROLLING_CHECKPOINT_REQUEST_TEMPLATE)
+                .expect("builtin rolling checkpoint request template"),
         }
     }
 }
