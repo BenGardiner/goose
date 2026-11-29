@@ -56,7 +56,7 @@ pub(crate) use tool_confirmation::{
 };
 
 pub(super) use inference_preparation::GooseInferenceRequestPreparer;
-pub(super) use oi_kit_agent::compaction::{CompactionMode, CompactionOperation};
+pub(super) use oi_kit_agent::compaction::{CompactionConfig, CompactionOperation};
 pub(super) use oi_kit_agent::skills::SkillOperation;
 pub(super) use ops_auto_effort::AutoEffortOperation;
 pub(super) use ops_context_relevance::{ContextRelevanceOperation, UnavailableDecisions};

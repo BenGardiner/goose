@@ -34,15 +34,26 @@ struct FeatureProvider {
     features: ProviderFeatures,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct RecordedProviderCall {
+    pub model_config: ModelConfig,
+    pub system: String,
+    pub tool_names: Vec<String>,
+}
+
 struct RecordingProvider {
     inner: Arc<dyn Provider>,
-    model_configs: Arc<StdMutex<Vec<ModelConfig>>>,
+    calls: Arc<StdMutex<Vec<RecordedProviderCall>>>,
 }
 
 #[async_trait::async_trait]
 impl Provider for RecordingProvider {
     fn get_name(&self) -> &str {
         self.inner.get_name()
+    }
+
+    fn endpoint_host(&self) -> Option<&str> {
+        self.inner.endpoint_host()
     }
 
     fn provider_session_id(&self) -> Option<String> {
@@ -64,10 +75,11 @@ impl Provider for RecordingProvider {
         tools: &[rmcp::model::Tool],
     ) -> Result<crate::providers::base::MessageStream, oi_kit_providers::errors::ProviderError>
     {
-        self.model_configs
-            .lock()
-            .unwrap()
-            .push(model_config.clone());
+        self.calls.lock().unwrap().push(RecordedProviderCall {
+            model_config: model_config.clone(),
+            system: system.to_string(),
+            tool_names: tools.iter().map(|t| t.name.to_string()).collect(),
+        });
         self.inner
             .stream(model_config, system, messages, tools)
             .await
@@ -93,6 +105,10 @@ impl Provider for RecordingProvider {
 impl Provider for FeatureProvider {
     fn get_name(&self) -> &str {
         self.inner.get_name()
+    }
+
+    fn endpoint_host(&self) -> Option<&str> {
+        self.inner.endpoint_host()
     }
 
     async fn stream(
@@ -146,7 +162,7 @@ pub(super) struct TestPipeline {
     session: Session,
     working_dir: std::path::PathBuf,
     scheduler: Option<Arc<dyn crate::scheduler_trait::SchedulerTrait>>,
-    recorded_model_configs: Option<Arc<StdMutex<Vec<ModelConfig>>>>,
+    recorded_calls: Option<Arc<StdMutex<Vec<RecordedProviderCall>>>>,
     /// Built on first use, so the `with_*` settings above are what it runs with.
     services: tokio::sync::OnceCell<Arc<StateMachineServices>>,
     _temp_dir: Arc<tempfile::TempDir>,
@@ -241,6 +257,32 @@ impl TestPipeline {
         self
     }
 
+    pub(super) fn with_warmer_config(
+        mut self,
+        warmer_config: oi_kit_agent::compaction::WarmerConfig,
+    ) -> Self {
+        assert!(
+            !self.services.initialized(),
+            "configure the pipeline before using it"
+        );
+        self.turn_settings.warmer_config = warmer_config;
+        self
+    }
+
+    pub(super) async fn warmer_state(&self) -> Option<oi_kit_agent::compaction::WarmerState> {
+        self.services().await.runtime.warmer_state(&self.session_id)
+    }
+
+    pub(super) async fn set_warmer_state(&self, state: oi_kit_agent::compaction::WarmerState) {
+        self.services()
+            .await
+            .set_compact_warmer_state(&self.session_id, state);
+    }
+
+    pub(super) async fn has_warm_head(&self) -> bool {
+        self.services().await.runtime.warmer_has_warm_head(&self.session_id)
+    }
+
     pub(super) fn context_limit(&self) -> usize {
         self.model_config.context_limit()
     }
@@ -298,6 +340,22 @@ impl TestPipeline {
         self
     }
 
+    pub(super) fn with_compaction_config(
+        mut self,
+        compaction_config: oi_kit_agent::compaction::CompactionConfig,
+    ) -> Self {
+        assert!(
+            !self.services.initialized(),
+            "configure the pipeline before using it"
+        );
+        self.turn_settings.compaction_config = compaction_config;
+        self
+    }
+
+    pub(super) fn compaction_config(&self) -> &oi_kit_agent::compaction::CompactionConfig {
+        &self.turn_settings.compaction_config
+    }
+
     pub(super) fn with_deferred_tools(mut self) -> Self {
         assert!(!self.services.initialized());
         self.turn_settings.defer_tools = true;
@@ -326,23 +384,28 @@ impl TestPipeline {
             !self.services.initialized(),
             "configure the pipeline before using it"
         );
-        let model_configs = Arc::new(StdMutex::new(Vec::new()));
+        let calls = Arc::new(StdMutex::new(Vec::new()));
         self.provider = Arc::new(RecordingProvider {
             inner: self.provider,
-            model_configs: model_configs.clone(),
+            calls: calls.clone(),
         });
-        self.recorded_model_configs = Some(model_configs);
+        self.recorded_calls = Some(calls);
         self
     }
 
-    pub(super) fn recorded_efforts(&self) -> Vec<Option<ThinkingEffort>> {
-        self.recorded_model_configs
+    pub(super) fn recorded_calls(&self) -> Vec<RecordedProviderCall> {
+        self.recorded_calls
             .as_ref()
             .expect("model config recording was not enabled")
             .lock()
             .unwrap()
+            .clone()
+    }
+
+    pub(super) fn recorded_efforts(&self) -> Vec<Option<ThinkingEffort>> {
+        self.recorded_calls()
             .iter()
-            .map(ModelConfig::thinking_effort)
+            .map(|call| call.model_config.thinking_effort())
             .collect()
     }
 
@@ -941,6 +1004,11 @@ async fn build_test_pipeline(
             compaction_threshold: COMPACTION_THRESHOLD,
             compaction_token_limit: usize::MAX,
             standalone_compaction: false,
+            compaction_config: oi_kit_agent::compaction::CompactionConfig::default(),
+            warmer_config: oi_kit_agent::compaction::WarmerConfig {
+                mode: oi_kit_agent::compaction::WarmerMode::Off,
+                ..oi_kit_agent::compaction::WarmerConfig::default()
+            },
             tool_call_cutoff: None,
             auto_effort: None,
             context_relevance: None,
@@ -950,7 +1018,7 @@ async fn build_test_pipeline(
         working_dir: session.working_dir.clone(),
         session,
         scheduler,
-        recorded_model_configs: None,
+        recorded_calls: None,
         services: tokio::sync::OnceCell::new(),
         _temp_dir: temp_dir,
     })

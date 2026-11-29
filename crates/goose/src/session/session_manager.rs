@@ -2335,7 +2335,17 @@ impl SessionStorage {
                     .and_then(|json| serde_json::from_str::<MessageMetadata>(&json).ok())
                     .unwrap_or_default();
                 metadata.agent_visible = message.metadata.agent_visible;
-                sqlx::query("UPDATE messages SET metadata_json = ? WHERE id = ?")
+                if let Some(ops) = &message.metadata.operations {
+                    let dest_ops = metadata.operations.get_or_insert_with(Box::default);
+                    for (op_name, notes) in ops.iter() {
+                        let entry = dest_ops.entry(op_name.clone()).or_default();
+                        for (k, v) in notes {
+                            entry.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                sqlx::query("UPDATE messages SET content_json = ?, metadata_json = ? WHERE id = ?")
+                    .bind(serde_json::to_string(&message.content)?)
                     .bind(serde_json::to_string(&metadata)?)
                     .bind(row_id)
                     .execute(&mut *tx)

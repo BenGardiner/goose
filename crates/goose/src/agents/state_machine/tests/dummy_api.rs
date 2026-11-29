@@ -31,6 +31,10 @@ impl Default for ProviderFeatures {
 #[derive(Clone)]
 enum ApiResponse {
     Reply(String),
+    DelayedReply {
+        text: String,
+        delay: std::time::Duration,
+    },
     ReplyWithDistinctIds(Vec<String>),
     ToolCall {
         name: String,
@@ -76,6 +80,7 @@ enum ApiMatcher {
 
 struct DummyApiState {
     features: ProviderFeatures,
+    cache_read_override: Mutex<Option<Option<i64>>>,
     rules: Mutex<Vec<ApiRule>>,
     calls: Mutex<Vec<ApiCall>>,
     next_response_id: AtomicUsize,
@@ -187,6 +192,14 @@ impl ApiCall {
         request_system(&self.body).contains(needle)
     }
 
+    pub(super) fn system_occurrences(&self, needle: &str) -> usize {
+        request_system(&self.body).matches(needle).count()
+    }
+
+    pub(super) fn system_prompt(&self) -> String {
+        request_system(&self.body)
+    }
+
     pub(super) fn advertises_tool(&self, name: &str) -> bool {
         self.body["tools"]
             .as_array()
@@ -201,6 +214,17 @@ impl ApiCall {
             .iter()
             .find(|tool| tool["function"]["name"].as_str() == Some(name))
             .map(|tool| &tool["function"]["parameters"])
+    }
+
+    pub(super) fn body(&self) -> &Value {
+        &self.body
+    }
+
+    pub(super) fn max_tokens(&self) -> Option<i64> {
+        self.body
+            .get("max_tokens")
+            .or_else(|| self.body.get("max_completion_tokens"))
+            .and_then(Value::as_i64)
     }
 
     pub(super) fn messages(&self) -> &[Value] {
@@ -225,6 +249,7 @@ impl DummyApi {
         let server = MockServer::start().await;
         let state = Arc::new(DummyApiState {
             features,
+            cache_read_override: Mutex::new(None),
             rules: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
             next_response_id: AtomicUsize::new(1),
@@ -264,6 +289,10 @@ impl DummyApi {
         self.state.calls.lock().unwrap().len()
     }
 
+    pub(super) fn set_cache_read_tokens(&self, tokens: Option<i64>) {
+        *self.state.cache_read_override.lock().unwrap() = Some(tokens);
+    }
+
     fn add_rule(&self, matcher: ApiMatcher, response: ApiResponse) -> usize {
         let mut rules = self.state.rules.lock().unwrap();
         rules.push(ApiRule {
@@ -298,6 +327,17 @@ pub(super) struct ConfiguredResponse<'a> {
 impl<'a> ApiRuleBuilder<'a> {
     pub(super) fn reply(self, text: impl Into<String>) -> ConfiguredResponse<'a> {
         self.configured(ApiResponse::Reply(text.into()))
+    }
+
+    pub(super) fn delay_reply(
+        self,
+        text: impl Into<String>,
+        delay: std::time::Duration,
+    ) -> ConfiguredResponse<'a> {
+        self.configured(ApiResponse::DelayedReply {
+            text: text.into(),
+            delay,
+        })
     }
 
     pub(super) fn reply_with_distinct_ids<const N: usize>(
@@ -536,13 +576,18 @@ impl DummyApiState {
             "chatcmpl-test-{}",
             self.next_response_id.fetch_add(1, Ordering::Relaxed)
         );
+        let cache_read_tokens = self
+            .cache_read_override
+            .lock()
+            .unwrap()
+            .unwrap_or(self.features.cache_read_tokens);
         let meta = |output_tokens: i64| ResponseMeta {
             id: &id,
             model,
             input_tokens,
             output_tokens,
             include_usage: self.features.reports_usage,
-            cache_read_tokens: self.features.cache_read_tokens,
+            cache_read_tokens,
             cache_write_tokens: self.features.cache_write_tokens,
         };
         match response {
@@ -551,6 +596,12 @@ impl DummyApiState {
                 &text,
                 None,
             )),
+            ApiResponse::DelayedReply { text, delay } => sse_response(reply_events(
+                &meta(text.chars().count() as i64),
+                &text,
+                None,
+            ))
+            .set_delay(delay),
             ApiResponse::ReplyWithDistinctIds(chunks) => {
                 let output_tokens: usize = chunks.iter().map(|chunk| chunk.chars().count()).sum();
                 sse_response(reply_events_with_distinct_ids(

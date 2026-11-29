@@ -16,6 +16,8 @@ use crate::session::Session;
 pub struct StatusOperation {
     provider: Arc<dyn Provider>,
     model_config: ModelConfig,
+    warmer: Option<Arc<oi_kit_agent::compaction::WarmerController>>,
+    auto_fast: Option<oi_kit_agent::compaction::AutoFastCompactConfig>,
 }
 
 impl StatusOperation {
@@ -23,7 +25,25 @@ impl StatusOperation {
         Self {
             provider,
             model_config,
+            warmer: None,
+            auto_fast: None,
         }
+    }
+
+    pub fn with_warmer(
+        mut self,
+        warmer: Option<Arc<oi_kit_agent::compaction::WarmerController>>,
+    ) -> Self {
+        self.warmer = warmer;
+        self
+    }
+
+    pub fn with_auto_fast(
+        mut self,
+        auto_fast: oi_kit_agent::compaction::AutoFastCompactConfig,
+    ) -> Self {
+        self.auto_fast = Some(auto_fast);
+        self
     }
 
     fn clear(conversation: &Conversation, emit: &Emitter) -> Result<OperationResult<GooseEffect>> {
@@ -67,6 +87,25 @@ impl StatusOperation {
         } else {
             "N/A".to_string()
         };
+        let auto_fast_line = match &self.auto_fast {
+            Some(af) => format!("\n- Auto fast-compact: {}", af.mode),
+            None => String::new(),
+        };
+        let warmer_line = match &self.warmer {
+            Some(ctrl) => {
+                let detail = if ctrl.is_warming() {
+                    " (warming...)".to_string()
+                } else if ctrl.has_warm_head() {
+                    " (warm head ready 🫠)".to_string()
+                } else if let Some(skip) = ctrl.last_skip_reason() {
+                    format!(" (skipped: {skip})")
+                } else {
+                    String::new()
+                };
+                format!("\n- Compact cache warmer: {:?}{}", ctrl.state(), detail)
+            }
+            None => String::new(),
+        };
         let response = Message::assistant()
             .with_text(format!(
                 "**Session status**\n\n\
@@ -75,7 +114,7 @@ impl StatusOperation {
                  - Provider: {}\n\
                  - Mode: {}\n\
                  - Tokens (lifetime): {}\n\
-                 - Context: {} / {} tokens ({})",
+                 - Context: {} / {} tokens ({}){}{}",
                 session.id,
                 self.model_config.model_name,
                 self.provider.get_name(),
@@ -84,6 +123,8 @@ impl StatusOperation {
                 context_tokens,
                 context_limit,
                 context_pct,
+                auto_fast_line,
+                warmer_line,
             ))
             .with_visibility(true, false);
         let command_message = messages_since_kickoff(conversation)?
