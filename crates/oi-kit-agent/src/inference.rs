@@ -15,6 +15,8 @@ use oi_kit_provider_types::conversation::{
 };
 use oi_kit_provider_types::errors::ProviderError;
 use oi_kit_provider_types::model::ModelConfig;
+#[cfg(not(target_arch = "wasm32"))]
+use oi_kit_provider_types::thinking::ThinkingEffort;
 use tracing_futures::Instrument;
 
 use crate::machine::MachineSession;
@@ -272,6 +274,8 @@ pub struct InferenceRunner<'a, S, E> {
     provider: Arc<dyn Provider>,
     model_config: ModelConfig,
     request_preparer: Arc<dyn InferenceRequestPreparer<S> + 'a>,
+    compaction_max_tokens: Option<i32>,
+    strip_tools_inband: bool,
     output: Mutex<InferenceOutput>,
     effect: std::marker::PhantomData<fn() -> E>,
 }
@@ -388,9 +392,21 @@ impl<'a, S: MaybeSync, E: InferenceEffect> InferenceRunner<'a, S, E> {
             provider,
             model_config,
             request_preparer: Arc::new(IdentityInferenceRequestPreparer),
+            compaction_max_tokens: None,
+            strip_tools_inband: false,
             output: Mutex::new(InferenceOutput::default()),
             effect: std::marker::PhantomData,
         }
+    }
+
+    pub fn with_compaction_overrides(
+        mut self,
+        max_tokens: Option<i32>,
+        strip_tools_inband: bool,
+    ) -> Self {
+        self.compaction_max_tokens = max_tokens;
+        self.strip_tools_inband = strip_tools_inband;
+        self
     }
 
     pub fn with_request_preparer(
@@ -512,21 +528,33 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
             .find(|message| message.is_agent_visible())
             .is_some_and(|message| message.metadata.hide_response);
 
-        let model_config = session
+        let is_compaction_turn = crate::compaction::awaits_compaction_reply(conversation);
+        let mut model_config = session
             .thinking_effort()
             .map(|effort| self.model_config.clone().with_thinking_effort(effort))
             .unwrap_or_else(|| self.model_config.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        if is_compaction_turn {
+            model_config = model_config.with_thinking_effort(ThinkingEffort::Off);
+            if let Some(max_tokens) = self.compaction_max_tokens {
+                model_config.max_tokens = Some(max_tokens);
+            }
+        }
         let span = inference_span(self.provider.as_ref(), &model_config);
 
         async {
             let PreparedInferenceRequest {
                 system_prompt,
-                tools,
+                mut tools,
                 additional_messages,
             } = self
                 .request_preparer
                 .prepare(session, conversation, input)
                 .await?;
+
+            if is_compaction_turn && self.strip_tools_inband {
+                tools.clear();
+            }
 
             for message in &additional_messages {
                 messages_for_provider.push(message.clone());
