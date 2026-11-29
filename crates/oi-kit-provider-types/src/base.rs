@@ -533,6 +533,15 @@ pub trait Provider: MaybeSend + MaybeSync {
     /// Get the name of this provider instance
     fn get_name(&self) -> &str;
 
+    /// Return the configured HTTP endpoint host (for example `"http://127.0.0.1:13305"`
+    /// or `"https://api.openai.com"`) when known.
+    ///
+    /// Local-only optimizations such as speculative compaction cache warming use
+    /// this to distinguish zero-marginal-cost local endpoints from metered cloud APIs.
+    fn endpoint_host(&self) -> Option<&str> {
+        None
+    }
+
     fn provider_session_id(&self) -> Option<String> {
         None
     }

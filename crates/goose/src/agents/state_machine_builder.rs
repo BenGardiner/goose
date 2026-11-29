@@ -17,7 +17,7 @@ use oi_kit_providers::typesafe::{TypeSafeProvider, TYPESAFE_DEFAULT_HOST};
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::state_machine::{
-    recipe_unsupported_message, CompactionMode, CompactionOperation, ContextRelevanceOperation,
+    recipe_unsupported_message, CompactionConfig, CompactionOperation, ContextRelevanceOperation,
     DoctorOperation, ExpiredToolsOperation, FinalOutputOperation, GooseEffect, GooseExtensions,
     GooseFinalOutputSchemaSource, GooseInferenceProvider, GooseInferenceRequestPreparer,
     GooseSkillSource, GooseToolApproval, InferenceRunner, McpPromptOperation, Operation,
@@ -43,7 +43,9 @@ pub(crate) struct StateMachineConfig<'a> {
     pub(crate) model_config: ModelConfig,
     pub(crate) context_limit: usize,
     pub(crate) compaction_threshold: f64,
-    pub(crate) standalone_compaction: bool,
+    pub(crate) compaction_config: CompactionConfig,
+    pub(crate) warmer: Option<Arc<oi_kit_agent::compaction::WarmerController>>,
+    pub(crate) shared_prefix: oi_kit_agent::inference::SharedInferencePrefix,
     pub(crate) tool_call_cutoff: usize,
     pub(crate) tool_pair_summarization: bool,
     pub(crate) defer_tools: bool,
@@ -109,7 +111,8 @@ pub(crate) fn build_state_machine(
         model_config,
         context_limit,
         compaction_threshold,
-        standalone_compaction,
+        compaction_config,
+        warmer,
         tool_call_cutoff,
         tool_pair_summarization,
         defer_tools,
@@ -128,6 +131,7 @@ pub(crate) fn build_state_machine(
         extra_operations,
         cancel,
         context_relevance,
+        shared_prefix,
     } = config;
     let manages_own_context = provider.manages_own_context();
     let deferral = Arc::new(ToolDeferral::new(defer_tools, always_load_tools));
@@ -148,24 +152,25 @@ pub(crate) fn build_state_machine(
                 compaction_threshold,
             )));
         }
-        let mode = if standalone_compaction {
-            CompactionMode::Standalone
-        } else {
-            CompactionMode::InBand
-        };
         operations.push(Arc::new(
             CompactionOperation::new(
-                Arc::new(GooseCompactionModel::new(
-                    provider.clone(),
-                    model_config.clone(),
-                )),
+                Arc::new(
+                    GooseCompactionModel::new_with_max_tokens(
+                        provider.clone(),
+                        model_config.clone(),
+                        compaction_config.max_output_tokens,
+                    )
+                    .with_shared_prefix(Arc::clone(&shared_prefix)),
+                ),
                 Arc::new(GooseTokenEstimator),
                 context_limit,
                 compaction_threshold,
             )
             .with_templates(compaction_templates()?)
-            .with_mode(mode)
-            .with_compact_command(),
+            .with_config(compaction_config)
+            .with_compact_command()
+            .with_warmer(warmer.clone())
+            .with_shared_prefix(Arc::clone(&shared_prefix)),
         ));
     }
     operations.extend([
@@ -225,7 +230,11 @@ pub(crate) fn build_state_machine(
         Arc::new(StopHookOperation::new(hook_manager, stop_hook_block_cap)),
         Arc::new(ExitOnErrorOperation),
         Arc::new(MaxTurnsOperation::new(max_turns)),
-        Arc::new(StatusOperation::new(provider.clone(), model_config.clone())),
+        Arc::new(
+            StatusOperation::new(provider.clone(), model_config.clone())
+                .with_warmer(warmer.clone())
+                .with_auto_fast(compaction_config.auto_fast),
+        ),
     ]);
     operations.extend(extra_operations);
     let request_preparer = GooseInferenceRequestPreparer {
@@ -235,10 +244,18 @@ pub(crate) fn build_state_machine(
         context_limit,
     };
     let inference_provider = Arc::new(GooseInferenceProvider::new(provider));
-    let inference = Arc::new(
-        InferenceRunner::new(inference_provider, model_config)
-            .with_request_preparer(Arc::new(request_preparer)),
-    );
+    let mut inference_runner = InferenceRunner::new(inference_provider, model_config)
+        .with_compaction_overrides(
+            Some(compaction_config.max_output_tokens),
+            compaction_config.strip_tools_inband,
+        )
+        .with_shared_prefix(shared_prefix)
+        .with_request_preparer(Arc::new(request_preparer));
+    if let Some(warmer) = warmer {
+        inference_runner =
+            inference_runner.with_warmer(warmer, compaction_config.prune, context_limit);
+    }
+    let inference = Arc::new(inference_runner);
     let mut steps = Vec::new();
     if crate::agents::execute_commands::slash_commands_enabled() {
         let mut command_operations: Vec<_> = operations

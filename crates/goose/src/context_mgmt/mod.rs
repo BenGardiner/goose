@@ -1,6 +1,10 @@
+pub mod slot_probe;
+
 pub use oi_kit_context_management::structured;
+pub use slot_probe::LlamaServerSlotProbe;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::conversation::message::{Message, MessageContent, MessageMetadata};
 use crate::conversation::Conversation;
@@ -11,11 +15,15 @@ use crate::{config::Config, token_counter::create_token_counter};
 use anyhow::Result;
 use indoc::indoc;
 use oi_kit_agent::compaction::{
-    CONVERSATION_CONTINUATION_TEXT, MANUAL_COMPACT_CONTINUATION_TEXT, TOOL_LOOP_CONTINUATION_TEXT,
+    CompactionConfig, CompactionMode, RollingCheckpointConfig, WarmerConfig, WarmerMode,
+    WarmupExecutor, CONVERSATION_CONTINUATION_TEXT, MANUAL_COMPACT_CONTINUATION_TEXT,
+    TOOL_LOOP_CONTINUATION_TEXT,
 };
+use oi_kit_context_management::PruneConfig;
 use oi_kit_providers::conversation::token_usage::ProviderUsage;
 use oi_kit_providers::errors::ProviderError;
 use oi_kit_providers::model::ModelConfig;
+use oi_kit_providers::thinking::ThinkingEffort;
 use rmcp::model::Role;
 #[cfg(test)]
 use rmcp::model::{Annotations, ContentBlock, TextContent};
@@ -143,17 +151,263 @@ pub async fn check_if_compaction_needed(
     Ok(needs_compaction)
 }
 
-pub(crate) struct GooseCompactionModel {
+pub const DEFAULT_COMPACT_MAX_TOKENS: u32 = 2048;
+pub const DEFAULT_COMPACT_KEEP_TAIL_TURNS: usize = 2;
+pub const DEFAULT_COMPACT_PRUNE_KEEP_RECENT_TOOLS: usize = 4;
+pub const DEFAULT_COMPACT_PRUNE_MAX_TOOL_CHARS: usize = 800;
+pub const DEFAULT_ROLLING_CHECKPOINT_DELTA_TOKENS: usize = 32_000;
+pub const DEFAULT_ROLLING_CHECKPOINT_MAX_RAW_TAIL_TOKENS: usize = 16_000;
+
+pub fn compaction_max_tokens() -> u32 {
+    Config::global()
+        .get_param::<usize>("GOOSE_COMPACT_MAX_TOKENS")
+        .ok()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_COMPACT_MAX_TOKENS)
+}
+
+pub fn compaction_config_from_config(standalone_compaction: bool) -> CompactionConfig {
+    let config = Config::global();
+    let mode = match config
+        .get_param::<String>("GOOSE_COMPACT_MODE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("adaptive" | "adaptive_self_model" | "adaptive-self-model") => {
+            CompactionMode::AdaptiveSelfModel
+        }
+        Some("standalone") => CompactionMode::Standalone,
+        Some("inband" | "in_band" | "in-band") => CompactionMode::InBand,
+        _ => {
+            if standalone_compaction {
+                CompactionMode::Standalone
+            } else {
+                CompactionMode::InBand
+            }
+        }
+    };
+
+    let max_output_tokens = compaction_max_tokens();
+    let keep_tail_turns = config
+        .get_param::<usize>("GOOSE_COMPACT_KEEP_TAIL_TURNS")
+        .unwrap_or(DEFAULT_COMPACT_KEEP_TAIL_TURNS);
+    let preprune_standalone = config
+        .get_param::<bool>("GOOSE_COMPACT_PREPRUNE_STANDALONE")
+        .unwrap_or(true);
+    let strip_tools_inband = config
+        .get_param::<bool>("GOOSE_COMPACT_STRIP_TOOLS_INBAND")
+        .unwrap_or(false);
+
+    let prune = PruneConfig {
+        keep_recent_tool_calls: config
+            .get_param::<usize>("GOOSE_COMPACT_PRUNE_KEEP_RECENT_TOOLS")
+            .unwrap_or(DEFAULT_COMPACT_PRUNE_KEEP_RECENT_TOOLS),
+        max_tool_response_chars: config
+            .get_param::<usize>("GOOSE_COMPACT_PRUNE_MAX_TOOL_CHARS")
+            .unwrap_or(DEFAULT_COMPACT_PRUNE_MAX_TOOL_CHARS),
+        ..PruneConfig::default()
+    };
+
+    let rolling = RollingCheckpointConfig {
+        enabled: config
+            .get_param::<bool>("GOOSE_ROLLING_CHECKPOINT")
+            .unwrap_or(false),
+        delta_tokens_threshold: config
+            .get_param::<usize>("GOOSE_ROLLING_CHECKPOINT_DELTA_TOKENS")
+            .unwrap_or(DEFAULT_ROLLING_CHECKPOINT_DELTA_TOKENS),
+        max_raw_tail_tokens: config
+            .get_param::<usize>("GOOSE_ROLLING_CHECKPOINT_MAX_RAW_TAIL_TOKENS")
+            .unwrap_or(DEFAULT_ROLLING_CHECKPOINT_MAX_RAW_TAIL_TOKENS),
+        max_output_tokens: max_output_tokens.min(1536),
+    };
+
+    let auto_fast_mode = match config
+        .get_param::<String>("GOOSE_AUTO_FAST_COMPACT")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("warm") => oi_kit_agent::compaction::AutoFastCompactMode::Warm,
+        Some("threshold") => oi_kit_agent::compaction::AutoFastCompactMode::Threshold,
+        Some("off" | "false" | "disabled") => oi_kit_agent::compaction::AutoFastCompactMode::Off,
+        Some("auto") => oi_kit_agent::compaction::AutoFastCompactMode::Auto,
+        Some(_) => oi_kit_agent::compaction::AutoFastCompactMode::Auto,
+        None => match config.get_param::<bool>("GOOSE_AUTO_FAST_COMPACT").ok() {
+            Some(false) => oi_kit_agent::compaction::AutoFastCompactMode::Off,
+            Some(true) => oi_kit_agent::compaction::AutoFastCompactMode::Auto,
+            None => oi_kit_agent::compaction::AutoFastCompactMode::Auto,
+        },
+    };
+
+    let auto_fast = oi_kit_agent::compaction::AutoFastCompactConfig {
+        mode: auto_fast_mode,
+        min_threshold_savings_ratio: config
+            .get_param::<f64>("GOOSE_AUTO_FAST_COMPACT_MIN_SAVINGS")
+            .unwrap_or(0.35),
+        threshold_headroom_ratio: config
+            .get_param::<f64>("GOOSE_AUTO_FAST_COMPACT_HEADROOM")
+            .unwrap_or(0.15),
+    };
+
+    CompactionConfig {
+        mode,
+        max_output_tokens,
+        keep_tail_turns,
+        preprune_standalone,
+        strip_tools_inband,
+        prune,
+        rolling,
+        auto_fast,
+    }
+}
+
+/// Resolve [`WarmerConfig`] from global configuration / environment variables.
+pub fn warmer_config_from_config() -> WarmerConfig {
+    let config = Config::global();
+    let defaults = WarmerConfig::default();
+
+    let mode = match config
+        .get_param::<String>("GOOSE_COMPACT_WARMER")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("always" | "on" | "true") => WarmerMode::Always,
+        Some("off" | "false" | "disabled") => WarmerMode::Off,
+        Some("auto") => WarmerMode::Auto,
+        Some(_) => WarmerMode::Auto,
+        None => match config.get_param::<bool>("GOOSE_COMPACT_WARMER").ok() {
+            Some(true) => WarmerMode::Always,
+            Some(false) => WarmerMode::Off,
+            None => WarmerMode::Auto,
+        },
+    };
+
+    let min_context_ratio = config
+        .get_param::<f64>("GOOSE_COMPACT_WARMER_MIN_CONTEXT_RATIO")
+        .ok()
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .unwrap_or(defaults.min_context_ratio);
+
+    let min_savings_ratio = config
+        .get_param::<f64>("GOOSE_COMPACT_WARMER_MIN_SAVINGS_RATIO")
+        .ok()
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .unwrap_or(defaults.min_savings_ratio);
+
+    let timeout_secs = config
+        .get_param::<u64>("GOOSE_COMPACT_WARMER_TIMEOUT_SECS")
+        .ok()
+        .filter(|&v| v > 0)
+        .unwrap_or(defaults.timeout.as_secs());
+
+    WarmerConfig {
+        mode,
+        min_context_ratio,
+        min_savings_ratio,
+        timeout: Duration::from_secs(timeout_secs),
+        ..defaults
+    }
+}
+
+/// Executes speculative `max_tokens: 1` cache-head warm-ups on the active
+/// provider while keeping prompt caching enabled and thinking disabled.
+pub(crate) struct GooseWarmupExecutor {
     provider: Arc<dyn Provider>,
     model_config: ModelConfig,
 }
 
-impl GooseCompactionModel {
+impl GooseWarmupExecutor {
     pub(crate) fn new(provider: Arc<dyn Provider>, model_config: ModelConfig) -> Self {
         Self {
             provider,
             model_config,
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl WarmupExecutor for GooseWarmupExecutor {
+    async fn warmup(
+        &self,
+        system_prompt: &str,
+        tools: &[rmcp::model::Tool],
+        messages: &[Message],
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<Duration, ProviderError> {
+        self.warmup_in_slot(system_prompt, tools, messages, 1, cancel)
+            .await
+    }
+
+    async fn warmup_in_slot(
+        &self,
+        system_prompt: &str,
+        tools: &[rmcp::model::Tool],
+        messages: &[Message],
+        target_slot: usize,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<Duration, ProviderError> {
+        let mut warmup_config = self
+            .model_config
+            .clone()
+            .with_thinking_effort(ThinkingEffort::Off)
+            .with_max_tokens(Some(1));
+        if oi_kit_agent::compaction::is_local_zero_cost_endpoint(
+            self.provider.get_name(),
+            self.provider.endpoint_host(),
+        ) {
+            warmup_config = warmup_config.with_merged_request_params(
+                std::collections::HashMap::from([(
+                    "id_slot".to_string(),
+                    serde_json::json!(target_slot),
+                )]),
+            );
+        }
+        let start = Instant::now();
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(start.elapsed()),
+            result = self.provider.complete(&warmup_config, system_prompt, messages, tools) => {
+                result.map(|_| start.elapsed())
+            }
+        }
+    }
+}
+
+pub(crate) struct GooseCompactionModel {
+    provider: Arc<dyn Provider>,
+    model_config: ModelConfig,
+    max_output_tokens: u32,
+    last_prefix: Option<oi_kit_agent::inference::SharedInferencePrefix>,
+}
+
+impl GooseCompactionModel {
+    #[allow(dead_code)]
+    pub(crate) fn new(provider: Arc<dyn Provider>, model_config: ModelConfig) -> Self {
+        Self::new_with_max_tokens(provider, model_config, compaction_max_tokens())
+    }
+
+    pub(crate) fn new_with_max_tokens(
+        provider: Arc<dyn Provider>,
+        model_config: ModelConfig,
+        max_output_tokens: u32,
+    ) -> Self {
+        Self {
+            provider,
+            model_config,
+            max_output_tokens,
+            last_prefix: None,
+        }
+    }
+
+    pub(crate) fn with_shared_prefix(
+        mut self,
+        prefix: oi_kit_agent::inference::SharedInferencePrefix,
+    ) -> Self {
+        self.last_prefix = Some(prefix);
+        self
     }
 }
 
@@ -165,19 +419,68 @@ impl oi_kit_context_management::CompactionModel for GooseCompactionModel {
         messages: &[Message],
     ) -> Result<(Message, ProviderUsage), ProviderError> {
         let session_id = crate::session_context::current_session_id().unwrap_or_default();
+        let capped_config = self
+            .model_config
+            .clone()
+            .with_max_tokens(Some(self.max_output_tokens as i32));
         let span = oi_kit_agent::inference::chat_span(
             self.provider.as_ref(),
-            &self.model_config,
+            &capped_config,
             &session_id,
             "compaction",
         );
         let result = crate::model_config::complete_one_shot(
             self.provider.as_ref(),
-            &self.model_config,
+            &capped_config,
             &session_id,
             system,
             messages,
             &[],
+        )
+        .instrument(span.clone())
+        .await;
+        match &result {
+            Ok((_, usage)) => oi_kit_agent::inference::record_chat_usage(&span, usage),
+            Err(error) => {
+                span.record("error.type", error.telemetry_type());
+            }
+        }
+        result
+    }
+
+    async fn complete_rolling(
+        &self,
+        system: &str,
+        messages: &[Message],
+        max_tokens: Option<u32>,
+    ) -> Result<(Message, ProviderUsage), ProviderError> {
+        let session_id = crate::session_context::current_session_id().unwrap_or_default();
+        let cap = max_tokens.unwrap_or(self.max_output_tokens);
+        // Preserve prompt caching (do NOT call with_prompt_cache_disabled) so the
+        // self-model's KV cache stays hot across the rolling checkpoint call.
+        let rolling_config = self
+            .model_config
+            .clone()
+            .with_thinking_effort(ThinkingEffort::Off)
+            .with_max_tokens(Some(cap as i32));
+        let span = oi_kit_agent::inference::chat_span(
+            self.provider.as_ref(),
+            &rolling_config,
+            &session_id,
+            "rolling_checkpoint",
+        );
+        let snapshot = self
+            .last_prefix
+            .as_ref()
+            .and_then(|shared| shared.lock().ok().and_then(|guard| guard.clone()));
+        let (effective_system, effective_tools): (&str, &[rmcp::model::Tool]) = match &snapshot {
+            Some(snap) => (snap.system_prompt.as_str(), snap.tools.as_slice()),
+            None => (system, &[]),
+        };
+        let result = crate::session_context::with_session_id(
+            Some(session_id),
+            self.provider
+                .complete(&rolling_config, effective_system, messages, effective_tools),
         )
         .instrument(span.clone())
         .await;
@@ -221,6 +524,9 @@ pub(crate) fn compaction_templates() -> Result<oi_kit_context_management::Templa
         compaction: crate::prompt_template::template_source("compaction.md")?,
         summary: crate::prompt_template::template_source("compaction_summary.md")?,
         request: crate::prompt_template::template_source("compaction_request.md")?,
+        rolling_checkpoint_request: crate::prompt_template::template_source(
+            "rolling_checkpoint_request.md",
+        )?,
     })
 }
 
@@ -628,5 +934,194 @@ mod tests {
         let result = tool_ids_to_summarize(&conversation, 2, 7);
         assert_eq!(result.len(), TOOLCALL_SUMMARIZATION_BATCH_SIZE);
         assert_eq!(result[0], "call0");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn compaction_config_from_config_defaults() {
+        let _guard = env_lock::lock_env([
+            ("GOOSE_COMPACT_MODE", None::<&str>),
+            ("GOOSE_COMPACT_MAX_TOKENS", None),
+            ("GOOSE_COMPACT_KEEP_TAIL_TURNS", None),
+            ("GOOSE_COMPACT_PREPRUNE_STANDALONE", None),
+            ("GOOSE_COMPACT_STRIP_TOOLS_INBAND", None),
+            ("GOOSE_COMPACT_PRUNE_KEEP_RECENT_TOOLS", None),
+            ("GOOSE_COMPACT_PRUNE_MAX_TOOL_CHARS", None),
+            ("GOOSE_ROLLING_CHECKPOINT", None),
+            ("GOOSE_ROLLING_CHECKPOINT_DELTA_TOKENS", None),
+            ("GOOSE_ROLLING_CHECKPOINT_MAX_RAW_TAIL_TOKENS", None),
+        ]);
+
+        let cfg = compaction_config_from_config(false);
+        assert_eq!(cfg.mode, CompactionMode::InBand);
+        assert_eq!(cfg.max_output_tokens, 2048);
+        assert_eq!(cfg.keep_tail_turns, 2);
+        assert!(cfg.preprune_standalone);
+        assert!(!cfg.strip_tools_inband);
+        assert_eq!(cfg.prune.keep_recent_tool_calls, 4);
+        assert_eq!(cfg.prune.max_tool_response_chars, 800);
+        assert!(!cfg.rolling.enabled);
+        assert_eq!(cfg.rolling.delta_tokens_threshold, 32_000);
+        assert_eq!(cfg.rolling.max_raw_tail_tokens, 16_000);
+        assert_eq!(cfg.rolling.max_output_tokens, 1536);
+
+        let standalone_cfg = compaction_config_from_config(true);
+        assert_eq!(standalone_cfg.mode, CompactionMode::Standalone);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn compaction_config_from_config_parses_overrides_and_mode_aliases() {
+        {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_COMPACT_MODE", Some("adaptive")),
+                ("GOOSE_COMPACT_MAX_TOKENS", Some("1024")),
+                ("GOOSE_COMPACT_KEEP_TAIL_TURNS", Some("3")),
+                ("GOOSE_COMPACT_PREPRUNE_STANDALONE", Some("false")),
+                ("GOOSE_COMPACT_STRIP_TOOLS_INBAND", Some("true")),
+                ("GOOSE_COMPACT_PRUNE_KEEP_RECENT_TOOLS", Some("2")),
+                ("GOOSE_COMPACT_PRUNE_MAX_TOOL_CHARS", Some("800")),
+                ("GOOSE_ROLLING_CHECKPOINT", Some("true")),
+                ("GOOSE_ROLLING_CHECKPOINT_DELTA_TOKENS", Some("20000")),
+                ("GOOSE_ROLLING_CHECKPOINT_MAX_RAW_TAIL_TOKENS", Some("8000")),
+            ]);
+
+            let cfg = compaction_config_from_config(false);
+            assert_eq!(cfg.mode, CompactionMode::AdaptiveSelfModel);
+            assert_eq!(cfg.max_output_tokens, 1024);
+            assert_eq!(cfg.keep_tail_turns, 3);
+            assert!(!cfg.preprune_standalone);
+            assert!(cfg.strip_tools_inband);
+            assert_eq!(cfg.prune.keep_recent_tool_calls, 2);
+            assert_eq!(cfg.prune.max_tool_response_chars, 800);
+            assert!(cfg.rolling.enabled);
+            assert_eq!(cfg.rolling.delta_tokens_threshold, 20_000);
+            assert_eq!(cfg.rolling.max_raw_tail_tokens, 8_000);
+            assert_eq!(cfg.rolling.max_output_tokens, 1024);
+        }
+
+        for (raw, standalone_default, expected) in [
+            (
+                "adaptive-self-model",
+                false,
+                CompactionMode::AdaptiveSelfModel,
+            ),
+            (
+                "adaptive_self_model",
+                false,
+                CompactionMode::AdaptiveSelfModel,
+            ),
+            ("standalone", false, CompactionMode::Standalone),
+            ("inband", true, CompactionMode::InBand),
+            ("in-band", true, CompactionMode::InBand),
+            ("bogus", false, CompactionMode::InBand),
+            ("bogus", true, CompactionMode::Standalone),
+        ] {
+            let _guard = env_lock::lock_env([("GOOSE_COMPACT_MODE", Some(raw))]);
+            assert_eq!(
+                compaction_config_from_config(standalone_default).mode,
+                expected,
+                "mode alias '{raw}' (standalone_default={standalone_default})"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn warmer_config_from_config_defaults_and_overrides() {
+        {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_COMPACT_WARMER", None::<&str>),
+                ("GOOSE_COMPACT_WARMER_MIN_CONTEXT_RATIO", None),
+                ("GOOSE_COMPACT_WARMER_MIN_SAVINGS_RATIO", None),
+                ("GOOSE_COMPACT_WARMER_TIMEOUT_SECS", None),
+            ]);
+
+            let cfg = warmer_config_from_config();
+            assert_eq!(cfg.mode, WarmerMode::Auto);
+            assert!((cfg.min_context_ratio - 0.35).abs() < f64::EPSILON);
+            assert!((cfg.min_savings_ratio - 0.30).abs() < f64::EPSILON);
+            assert_eq!(cfg.timeout, Duration::from_secs(180));
+        }
+
+        {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_COMPACT_WARMER", Some("always")),
+                ("GOOSE_COMPACT_WARMER_MIN_CONTEXT_RATIO", Some("0.50")),
+                ("GOOSE_COMPACT_WARMER_MIN_SAVINGS_RATIO", Some("0.60")),
+                ("GOOSE_COMPACT_WARMER_TIMEOUT_SECS", Some("45")),
+            ]);
+
+            let cfg = warmer_config_from_config();
+            assert_eq!(cfg.mode, WarmerMode::Always);
+            assert!((cfg.min_context_ratio - 0.50).abs() < f64::EPSILON);
+            assert!((cfg.min_savings_ratio - 0.60).abs() < f64::EPSILON);
+            assert_eq!(cfg.timeout, Duration::from_secs(45));
+        }
+
+        for (raw, expected) in [
+            ("off", WarmerMode::Off),
+            ("false", WarmerMode::Off),
+            ("disabled", WarmerMode::Off),
+            ("always", WarmerMode::Always),
+            ("on", WarmerMode::Always),
+            ("auto", WarmerMode::Auto),
+            ("bogus", WarmerMode::Auto),
+        ] {
+            let _guard = env_lock::lock_env([("GOOSE_COMPACT_WARMER", Some(raw))]);
+            assert_eq!(warmer_config_from_config().mode, expected);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn compaction_config_parses_auto_fast_compact_env_vars() {
+        use oi_kit_agent::compaction::AutoFastCompactMode;
+
+        // Default settings (unset env vars)
+        {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_AUTO_FAST_COMPACT", None::<&str>),
+                ("GOOSE_AUTO_FAST_COMPACT_MIN_SAVINGS", None),
+                ("GOOSE_AUTO_FAST_COMPACT_HEADROOM", None),
+            ]);
+
+            let cfg = compaction_config_from_config(false);
+            assert_eq!(cfg.auto_fast.mode, AutoFastCompactMode::Auto);
+            assert!((cfg.auto_fast.min_threshold_savings_ratio - 0.35).abs() < f64::EPSILON);
+            assert!((cfg.auto_fast.threshold_headroom_ratio - 0.15).abs() < f64::EPSILON);
+        }
+
+        // Custom settings
+        {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_AUTO_FAST_COMPACT", Some("warm")),
+                ("GOOSE_AUTO_FAST_COMPACT_MIN_SAVINGS", Some("0.45")),
+                ("GOOSE_AUTO_FAST_COMPACT_HEADROOM", Some("0.20")),
+            ]);
+
+            let cfg = compaction_config_from_config(false);
+            assert_eq!(cfg.auto_fast.mode, AutoFastCompactMode::Warm);
+            assert!((cfg.auto_fast.min_threshold_savings_ratio - 0.45).abs() < f64::EPSILON);
+            assert!((cfg.auto_fast.threshold_headroom_ratio - 0.20).abs() < f64::EPSILON);
+        }
+
+        // Mode variants
+        for (raw, expected) in [
+            ("auto", AutoFastCompactMode::Auto),
+            ("warm", AutoFastCompactMode::Warm),
+            ("threshold", AutoFastCompactMode::Threshold),
+            ("off", AutoFastCompactMode::Off),
+            ("false", AutoFastCompactMode::Off),
+            ("disabled", AutoFastCompactMode::Off),
+            ("invalid", AutoFastCompactMode::Auto),
+        ] {
+            let _guard = env_lock::lock_env([("GOOSE_AUTO_FAST_COMPACT", Some(raw))]);
+            assert_eq!(
+                compaction_config_from_config(false).auto_fast.mode,
+                expected,
+                "variant '{raw}'"
+            );
+        }
     }
 }

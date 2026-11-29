@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
+use oi_kit_agent::compaction::WarmerController;
 use oi_kit_agent::steer::SteerQueue;
 use tokio::sync::mpsc;
 
@@ -26,6 +27,8 @@ pub struct SessionRuntime {
     /// Per session, in attach order; the last one is who the session currently talks to.
     attachments: Mutex<HashMap<String, IndexMap<u64, Attachment>>>,
     steer_queues: Mutex<HashMap<String, SteerQueue>>,
+    warmers: Mutex<HashMap<String, (String, Arc<WarmerController>)>>,
+    shared_prefixes: Mutex<HashMap<String, oi_kit_agent::inference::SharedInferencePrefix>>,
     lifetimes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(super) confirmations: ToolConfirmationCoordinator,
     pub runs: Arc<ActiveRunRegistry>,
@@ -38,6 +41,8 @@ impl SessionRuntime {
             resident: Mutex::new(lru::LruCache::unbounded()),
             attachments: Mutex::new(HashMap::new()),
             steer_queues: Mutex::new(HashMap::new()),
+            warmers: Mutex::new(HashMap::new()),
+            shared_prefixes: Mutex::new(HashMap::new()),
             lifetimes: Mutex::new(HashMap::new()),
             confirmations: ToolConfirmationCoordinator::new(),
             runs: Arc::new(ActiveRunRegistry::default()),
@@ -172,6 +177,86 @@ impl SessionRuntime {
             .remove(session_id);
     }
 
+    /// Return the session's persistent compaction warmer, creating one if none
+    /// exists yet or if the session's provider/model key changed.
+    pub(super) fn warmer(
+        &self,
+        session_id: &str,
+        key: &str,
+        create: impl FnOnce() -> Arc<WarmerController>,
+    ) -> Arc<WarmerController> {
+        let Ok(mut warmers) = self.warmers.lock() else {
+            return create();
+        };
+        if let Some((existing_key, controller)) = warmers.get(session_id) {
+            if existing_key == key {
+                return Arc::clone(controller);
+            }
+            controller.cancel_in_flight();
+        }
+        let controller = create();
+        warmers.insert(
+            session_id.to_string(),
+            (key.to_string(), Arc::clone(&controller)),
+        );
+        controller
+    }
+
+    pub(crate) fn warmer_state(
+        &self,
+        session_id: &str,
+    ) -> Option<oi_kit_agent::compaction::WarmerState> {
+        self.warmers
+            .lock()
+            .ok()
+            .and_then(|warmers| warmers.get(session_id).map(|(_, ctrl)| ctrl.state()))
+    }
+
+    pub(crate) fn warmer_has_warm_head(&self, session_id: &str) -> bool {
+        self.warmers
+            .lock()
+            .ok()
+            .and_then(|warmers| {
+                warmers
+                    .get(session_id)
+                    .map(|(_, ctrl)| ctrl.has_warm_head())
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn set_warmer_state(
+        &self,
+        session_id: &str,
+        state: oi_kit_agent::compaction::WarmerState,
+    ) {
+        if let Ok(warmers) = self.warmers.lock() {
+            if let Some((_, ctrl)) = warmers.get(session_id) {
+                ctrl.set_state(state);
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_warmer_head(&self, session_id: &str) {
+        if let Ok(warmers) = self.warmers.lock() {
+            if let Some((_, ctrl)) = warmers.get(session_id) {
+                ctrl.invalidate_warm_head();
+            }
+        }
+    }
+
+    pub(crate) fn shared_prefix(
+        &self,
+        session_id: &str,
+    ) -> oi_kit_agent::inference::SharedInferencePrefix {
+        let Ok(mut prefixes) = self.shared_prefixes.lock() else {
+            return Arc::new(std::sync::Mutex::new(None));
+        };
+        prefixes
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(None)))
+            .clone()
+    }
+
     /// Whether an eviction candidate must stay: touched again since it was chosen, or busy
     /// (then it goes back to the resident set).
     pub(super) fn keep_resident(&self, session_id: &str) -> bool {
@@ -204,6 +289,14 @@ impl SessionRuntime {
             .expect("session runtime poisoned")
             .remove(session_id);
         self.discard_pending_steers(session_id);
+        if let Ok(mut warmers) = self.warmers.lock() {
+            if let Some((_, controller)) = warmers.remove(session_id) {
+                controller.cancel_in_flight();
+            }
+        }
+        if let Ok(mut prefixes) = self.shared_prefixes.lock() {
+            prefixes.remove(session_id);
+        }
         self.confirmations.release(session_id);
         self.runs.cancel_agent_run(session_id);
     }

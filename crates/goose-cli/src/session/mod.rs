@@ -641,7 +641,8 @@ impl CliSession {
                 self.ensure_extensions_loaded(true).await?;
             }
 
-            self.display_context_usage().await?;
+            let (ctx_tokens, ctx_limit, warm_ready_now) =
+                self.display_context_usage_with_snapshot().await?;
 
             let conversation_strings: Vec<String> = self
                 .messages
@@ -658,7 +659,44 @@ impl CliSession {
 
             output::run_status_hook("waiting");
             program_status::report_idle();
+
+            // If background cache-head warming finishes while the user is idle at
+            // the prompt, print the updated 🫠 context bar cleanly via rustyline's
+            // ExternalPrinter so the prompt redraws without losing typed input.
+            let warm_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let warm_watcher = if !warm_ready_now && ctx_limit > 0 {
+                editor.create_external_printer().ok().map(|mut printer| {
+                    let stop = std::sync::Arc::clone(&warm_watcher_stop);
+                    let services = std::sync::Arc::clone(&self.services);
+                    let session_id = self.session_id.clone();
+                    std::thread::spawn(move || {
+                        use rustyline::ExternalPrinter;
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            std::thread::sleep(std::time::Duration::from_millis(400));
+                            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            if services.compact_cache_warm(&session_id) {
+                                let line = output::format_context_usage_line(
+                                    ctx_tokens,
+                                    ctx_limit,
+                                    true,
+                                );
+                                let _ = printer.print(format!("{line}\n"));
+                                break;
+                            }
+                        }
+                    })
+                })
+            } else {
+                None
+            };
+
             let input = input::get_input(&mut editor, Some(&conversation_strings))?;
+            warm_watcher_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = warm_watcher {
+                let _ = handle.join();
+            }
             if matches!(input, InputResult::Exit) {
                 break;
             }
@@ -822,6 +860,10 @@ impl CliSession {
         self.process_agent_response(true, CancellationToken::default())
             .await?;
         output::hide_thinking();
+
+        if content.trim().starts_with("/compact") {
+            self.services.invalidate_compact_cache_warm(&self.session_id);
+        }
 
         let elapsed = start_time.elapsed();
         let elapsed_str = format_elapsed_time(elapsed);
@@ -1321,6 +1363,7 @@ impl CliSession {
             self.process_agent_response(true, CancellationToken::default())
                 .await?;
             output::hide_thinking();
+            self.services.invalidate_compact_cache_warm(&self.session_id);
         } else {
             println!("{}", console::style("Compaction cancelled.").yellow());
         }
@@ -1965,6 +2008,11 @@ impl CliSession {
 
     /// Display enhanced context usage with session totals
     pub async fn display_context_usage(&self) -> Result<()> {
+        let _ = self.display_context_usage_with_snapshot().await?;
+        Ok(())
+    }
+
+    async fn display_context_usage_with_snapshot(&self) -> Result<(usize, usize, bool)> {
         let provider = self.services.provider(&self.session_id).await?;
         let model_config = self
             .services
@@ -1983,11 +2031,17 @@ impl CliSession {
             .get_goose_provider()
             .unwrap_or_else(|_| "unknown".to_string());
 
+        let warm_head_ready = self.services.compact_cache_warm(&self.session_id);
+
         match self.get_session().await {
             Ok(metadata) => {
                 let total_tokens = metadata.usage.total_tokens.unwrap_or(0) as usize;
 
-                output::display_context_usage(total_tokens, context_limit);
+                output::display_context_usage_with_warm_indicator(
+                    total_tokens,
+                    context_limit,
+                    warm_head_ready,
+                );
 
                 if show_cost {
                     output::display_cost_usage(
@@ -1996,13 +2050,14 @@ impl CliSession {
                         &metadata.usage,
                     );
                 }
+
+                Ok((total_tokens, context_limit, warm_head_ready))
             }
             Err(_) => {
                 output::display_context_usage(0, context_limit);
+                Ok((0, context_limit, warm_head_ready))
             }
         }
-
-        Ok(())
     }
 
     /// Handle prompt command execution

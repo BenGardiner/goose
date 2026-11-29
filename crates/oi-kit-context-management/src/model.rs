@@ -16,6 +16,19 @@ pub trait CompactionModel: Send + Sync {
         system: &str,
         messages: &[Message],
     ) -> Result<(Message, ProviderUsage), ProviderError>;
+
+    /// Complete a rolling delta checkpoint request on the active self-model.
+    /// Implementations should preserve prompt caching while setting
+    /// `ThinkingEffort::Off` and capping output tokens to `max_tokens`.
+    async fn complete_rolling(
+        &self,
+        system: &str,
+        messages: &[Message],
+        max_tokens: Option<u32>,
+    ) -> Result<(Message, ProviderUsage), ProviderError> {
+        let _ = max_tokens;
+        self.complete(system, messages).await
+    }
 }
 
 /// Counts tokens for usage estimation and retained-context reporting.
