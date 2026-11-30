@@ -157,3 +157,49 @@ async fn load_skill_stays_a_direct_tool_in_code_mode() -> Result<()> {
     result.assert_message(-1, Agent, "following the skill");
     Ok(())
 }
+
+#[tokio::test]
+async fn nested_subdirectory_hints_are_not_duplicated_and_preserve_system_prompt() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let data_dir = pipeline.working_dir().join("data");
+    let sub_a = data_dir.join("a");
+    let sub_b = data_dir.join("b");
+    std::fs::create_dir_all(&sub_a)?;
+    std::fs::create_dir_all(&sub_b)?;
+    std::fs::write(data_dir.join("AGENTS.md"), "SHARED_DATA_ANCESTOR_HINT")?;
+
+    api.on("inspect first subdir")
+        .call(ADD, json!({ "value": 1, "path": "data/a/file1.txt" }));
+    api.on("result: 1").reply("first subdir done");
+    pipeline.run(["inspect first subdir"]).await?;
+
+    let calls_after_a = api.calls();
+    let sys_after_a = calls_after_a.last().unwrap().system_prompt();
+    assert_eq!(
+        calls_after_a
+            .last()
+            .unwrap()
+            .system_occurrences("SHARED_DATA_ANCESTOR_HINT"),
+        1,
+        "shared ancestor hint should appear once after touching data/a"
+    );
+
+    api.on("inspect second subdir")
+        .call(ADD, json!({ "value": 2, "path": "data/b/file2.txt" }));
+    api.on("result: 2").reply("second subdir done");
+    pipeline.run(["inspect second subdir"]).await?;
+
+    let calls_after_b = api.calls();
+    let last_call = calls_after_b.last().unwrap();
+    assert_eq!(
+        last_call.system_occurrences("SHARED_DATA_ANCESTOR_HINT"),
+        1,
+        "touching sibling data/b must not duplicate data/AGENTS.md in system prompt"
+    );
+    assert_eq!(
+        last_call.system_prompt(),
+        sys_after_a,
+        "system prompt must stay byte-for-byte identical when touching a sibling subdir under the same ancestor hints"
+    );
+    Ok(())
+}

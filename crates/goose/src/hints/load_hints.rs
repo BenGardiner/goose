@@ -41,7 +41,10 @@ impl SubdirectoryHintTracker {
         let hints_filenames = get_context_filenames();
         Self {
             loaded_dirs: HashSet::new(),
-            loaded_files: global_hint_paths(&hints_filenames).into_iter().collect(),
+            loaded_files: global_hint_paths(&hints_filenames)
+                .into_iter()
+                .filter_map(|p| p.canonicalize().ok())
+                .collect(),
             pending_dirs: Vec::new(),
             hints_filenames,
         }
@@ -87,6 +90,9 @@ impl SubdirectoryHintTracker {
             return Vec::new();
         };
 
+        let git_root = find_git_root(&working_dir);
+        let import_boundary = git_root.unwrap_or(&working_dir);
+
         let mut results = Vec::new();
         for dir in pending {
             let Ok(dir) = dir.canonicalize() else {
@@ -95,19 +101,28 @@ impl SubdirectoryHintTracker {
             if !dir.starts_with(&working_dir) || dir == working_dir {
                 continue;
             }
-            if self.loaded_dirs.contains(&dir) {
-                continue;
+            let mut ancestors: Vec<PathBuf> = dir
+                .ancestors()
+                .take_while(|d| d.starts_with(&working_dir) && *d != working_dir)
+                .map(Path::to_path_buf)
+                .collect();
+            ancestors.reverse();
+
+            for ancestor in ancestors {
+                if self.loaded_dirs.contains(&ancestor) {
+                    continue;
+                }
+                if let Some(content) = load_hints_for_single_directory(
+                    &ancestor,
+                    import_boundary,
+                    &self.hints_filenames,
+                    &mut self.loaded_files,
+                ) {
+                    let key = format!("subdir_hints:{}", ancestor.display());
+                    results.push((key, content));
+                }
+                self.loaded_dirs.insert(ancestor);
             }
-            if let Some(content) = load_hints_from_directory(
-                &dir,
-                &working_dir,
-                &self.hints_filenames,
-                &mut self.loaded_files,
-            ) {
-                let key = format!("subdir_hints:{}", dir.display());
-                results.push((key, content));
-            }
-            self.loaded_dirs.insert(dir);
         }
         results
     }
@@ -123,9 +138,9 @@ fn resolve_to_parent_dir(token: &str, working_dir: &Path) -> Option<PathBuf> {
     resolved.parent().map(|d| d.to_path_buf())
 }
 
-fn load_hints_from_directory(
+fn load_hints_for_single_directory(
     directory: &Path,
-    working_dir: &Path,
+    import_boundary: &Path,
     hints_filenames: &[String],
     loaded_files: &mut HashSet<PathBuf>,
 ) -> Option<String> {
@@ -133,37 +148,24 @@ fn load_hints_from_directory(
         return None;
     }
 
-    if !directory.starts_with(working_dir) || directory == working_dir {
-        return None;
-    }
-
-    let git_root = find_git_root(working_dir);
-    let import_boundary = git_root.unwrap_or(working_dir);
     let gitignore = Gitignore::empty();
-
-    let mut directories: Vec<PathBuf> = directory
-        .ancestors()
-        .take_while(|dir| dir.starts_with(working_dir) && *dir != working_dir)
-        .map(Path::to_path_buf)
-        .collect();
-    directories.reverse();
-
     let mut contents = Vec::new();
-    for dir in directories {
-        for hints_filename in hints_filenames {
-            let hints_path = dir.join(hints_filename);
-            if hints_path.is_file() && loaded_files.insert(hints_path.clone()) {
-                let mut visited = HashSet::new();
-                let expanded = read_referenced_files(
-                    &hints_path,
-                    import_boundary,
-                    &mut visited,
-                    0,
-                    &gitignore,
-                );
-                if !expanded.is_empty() {
-                    contents.push(expanded);
-                }
+    for hints_filename in hints_filenames {
+        let hints_path = directory.join(hints_filename);
+        let Ok(canonical_path) = hints_path.canonicalize() else {
+            continue;
+        };
+        if canonical_path.is_file() && loaded_files.insert(canonical_path) {
+            let mut visited = HashSet::new();
+            let expanded = read_referenced_files(
+                &hints_path,
+                import_boundary,
+                &mut visited,
+                0,
+                &gitignore,
+            );
+            if !expanded.is_empty() {
+                contents.push(expanded);
             }
         }
     }
@@ -875,11 +877,88 @@ End of hints"#;
         }
 
         let hints = tracker.load_new_hints(&project_root);
-        assert_eq!(hints.len(), 2);
+        assert_eq!(hints.len(), 3);
+        assert!(hints[0].0.contains("parent"));
         assert!(hints[0].1.contains("shared parent hints"));
-        assert!(hints[0].1.contains("first hints"));
-        assert!(hints[1].1.contains("second hints"));
+        assert!(!hints[0].1.contains("first hints"));
+
+        assert!(hints[1].0.contains("first"));
+        assert!(hints[1].1.contains("first hints"));
         assert!(!hints[1].1.contains("shared parent hints"));
+
+        assert!(hints[2].0.contains("second"));
+        assert!(hints[2].1.contains("second hints"));
+        assert!(!hints[2].1.contains("shared parent hints"));
+
+        let combined: String = hints
+            .iter()
+            .map(|(_, v)| v.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(combined.matches("shared parent hints").count(), 1);
+        assert_eq!(combined.matches("first hints").count(), 1);
+        assert_eq!(combined.matches("second hints").count(), 1);
+    }
+
+    #[test]
+    fn tracker_deduplicates_ancestor_hints_across_sibling_and_parent_subdirectories() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        let data_dir = project_root.join("data");
+        let private_dir = data_dir.join("private");
+        let plans_dir = private_dir.join("plans");
+        let scenarios_dir = private_dir.join("scenarios");
+        let reports_dir = private_dir.join("reports");
+        fs::create_dir_all(&plans_dir).unwrap();
+        fs::create_dir_all(&scenarios_dir).unwrap();
+        fs::create_dir_all(&reports_dir).unwrap();
+
+        fs::write(data_dir.join(AGENTS_MD_FILENAME), "DATA_ANCESTOR_HINT").unwrap();
+        fs::write(
+            private_dir.join(AGENTS_MD_FILENAME),
+            "PRIVATE_ANCESTOR_HINT",
+        )
+        .unwrap();
+
+        let mut tracker = SubdirectoryHintTracker::new();
+
+        // First touch under data/private/plans should load data/AGENTS.md and data/private/AGENTS.md once each.
+        let plans_args: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"path": "data/private/plans/a.json"}"#).unwrap();
+        tracker.record_tool_arguments(&Some(plans_args), &project_root);
+        let first_hints = tracker.load_new_hints(&project_root);
+        let combined_first: String = first_hints
+            .iter()
+            .map(|(_, v)| v.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            combined_first.matches("DATA_ANCESTOR_HINT").count(),
+            1,
+            "data/AGENTS.md should be loaded once"
+        );
+        assert_eq!(
+            combined_first.matches("PRIVATE_ANCESTOR_HINT").count(),
+            1,
+            "data/private/AGENTS.md should be loaded once"
+        );
+
+        // Subsequent touches to sibling subdirs and ancestor dir itself must NOT re-emit already-loaded ancestor hints.
+        for path in [
+            "data/private/scenarios/b.json",
+            "data/private/reports/c.json",
+            "data/private/household.json",
+            "data/AGENTS.md",
+        ] {
+            let args: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&format!(r#"{{"path": "{path}"}}"#)).unwrap();
+            tracker.record_tool_arguments(&Some(args), &project_root);
+            let next_hints = tracker.load_new_hints(&project_root);
+            assert!(
+                next_hints.is_empty(),
+                "expected no duplicate hints when touching {path}, got: {next_hints:?}"
+            );
+        }
     }
 
     #[test]
