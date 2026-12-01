@@ -947,10 +947,8 @@ fn test_new_session_honors_recipe_model_without_recipe_provider() {
             .description("A recipe that only overrides the model")
             .instructions("Use the requested model")
             .settings(Settings {
-                goose_provider: None,
                 goose_model: Some(recipe_model.to_string()),
-                temperature: None,
-                max_turns: None,
+                ..Default::default()
             })
             .build()
             .unwrap();

@@ -141,6 +141,23 @@ impl ModelConfig {
                         .input
                         .contains(&crate::canonical::Modality::Image),
                 );
+            } else if provider_name == "openai"
+                || provider_name == "ollama"
+                || provider_name == "local"
+                || provider_name.starts_with("custom_")
+            {
+                let name = self.model_name.to_lowercase();
+                if name.contains("vision")
+                    || name.contains("-vl")
+                    || name.contains("_vl")
+                    || name.contains("gemma-4")
+                    || name.contains("llava")
+                    || name.contains("pixtral")
+                    || name.contains("siglip")
+                    || name.contains("omni")
+                {
+                    self.supports_vision = Some(true);
+                }
             }
         }
         self
