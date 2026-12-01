@@ -98,7 +98,9 @@ impl ProviderDef for CodexAcpProvider {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use crate::config::ConfigError;
     #[cfg(unix)]
     use std::fs;
