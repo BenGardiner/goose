@@ -613,7 +613,12 @@ async fn flatpak_shell_command(
     command
 }
 
-const AGENT_ENVIRONMENT: [(&str, &str); 2] = [("AGENT", "goose"), ("GOOSE_TERMINAL", "1")];
+const AGENT_ENVIRONMENT: [(&str, &str); 4] = [
+    ("AGENT", "goose"),
+    ("GOOSE_TERMINAL", "1"),
+    ("NO_COLOR", "1"),
+    ("PYTHONUNBUFFERED", "1"),
+];
 
 fn apply_session_environment(command: &mut tokio::process::Command, session_id: Option<&str>) {
     command.envs(AGENT_ENVIRONMENT);
@@ -950,6 +955,11 @@ mod tests {
             assert_eq!(env("AGENT_SESSION_ID"), expected);
             assert_eq!(env("AGENT"), Some(Some(std::ffi::OsStr::new("goose"))));
             assert_eq!(env("GOOSE_TERMINAL"), Some(Some(std::ffi::OsStr::new("1"))));
+            assert_eq!(env("NO_COLOR"), Some(Some(std::ffi::OsStr::new("1"))));
+            assert_eq!(
+                env("PYTHONUNBUFFERED"),
+                Some(Some(std::ffi::OsStr::new("1")))
+            );
         }
     }
 
@@ -970,7 +980,13 @@ mod tests {
                     .get_args()
                     .map(|arg| arg.to_string_lossy().into_owned())
                     .collect::<Vec<_>>(),
-                vec!["--env=AGENT=goose", "--env=GOOSE_TERMINAL=1", expected]
+                vec![
+                    "--env=AGENT=goose",
+                    "--env=GOOSE_TERMINAL=1",
+                    "--env=NO_COLOR=1",
+                    "--env=PYTHONUNBUFFERED=1",
+                    expected
+                ]
             );
         }
     }
