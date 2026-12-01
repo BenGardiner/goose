@@ -62,6 +62,14 @@ pub async fn resolve_provider_and_model_config(
     if let Some(max_tokens) = recipe_settings.and_then(|s| s.max_tokens) {
         model_config = model_config.with_max_tokens(Some(max_tokens));
     }
+    if let Some(thinking) = recipe_settings.and_then(|s| s.thinking) {
+        let effort = if thinking {
+            ThinkingEffort::Medium
+        } else {
+            ThinkingEffort::Off
+        };
+        model_config = model_config.with_thinking_effort(effort);
+    }
     Ok((provider, model_config))
 }
 

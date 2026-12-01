@@ -1394,6 +1394,15 @@ impl SummonClient {
             model_config.max_tokens = Some(tokens);
         }
 
+        if let Some(thinking) = recipe.settings.as_ref().and_then(|s| s.thinking) {
+            let effort = if thinking {
+                oi_kit_providers::thinking::ThinkingEffort::Medium
+            } else {
+                oi_kit_providers::thinking::ThinkingEffort::Off
+            };
+            model_config = model_config.with_thinking_effort(effort);
+        }
+
         Ok(model_config)
     }
 
@@ -2743,6 +2752,46 @@ You review code."#;
             .expect("resolve_model_config");
 
         assert_eq!(resolved.max_tokens, Some(2048));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_resolve_model_config_recipe_thinking() {
+        let _env = env_lock::lock_env([
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+            ("GOOSE_SUBAGENT_MODEL", None::<&str>),
+        ]);
+
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let params = DelegateParams::default();
+
+        for (thinking, expected) in [
+            (false, oi_kit_providers::thinking::ThinkingEffort::Off),
+            (true, oi_kit_providers::thinking::ThinkingEffort::Medium),
+        ] {
+            let mut recipe = empty_recipe();
+            recipe.settings = Some(crate::recipe::Settings {
+                thinking: Some(thinking),
+                ..Default::default()
+            });
+
+            let resolved = client
+                .resolve_model_config(
+                    &params,
+                    &recipe,
+                    &session_with(parent_config()),
+                    PROVIDER,
+                    None,
+                )
+                .expect("resolve_model_config");
+
+            assert_eq!(
+                resolved.thinking_effort(),
+                Some(expected),
+                "thinking={thinking}"
+            );
+        }
     }
 
     #[tokio::test]

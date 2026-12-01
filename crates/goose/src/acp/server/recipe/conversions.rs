@@ -111,6 +111,7 @@ impl From<RecipeSettingsDto> for Settings {
             compaction_threshold: dto.compaction_threshold,
             supports_vision: dto.supports_vision,
             max_tokens: dto.max_tokens,
+            thinking: dto.thinking,
         }
     }
 }
@@ -125,6 +126,7 @@ impl From<Settings> for RecipeSettingsDto {
             compaction_threshold: settings.compaction_threshold,
             supports_vision: settings.supports_vision,
             max_tokens: settings.max_tokens,
+            thinking: settings.thinking,
         }
     }
 }
@@ -541,6 +543,7 @@ mod tests {
                 compaction_threshold: Some(0.55),
                 supports_vision: Some(true),
                 max_tokens: Some(2048),
+                thinking: Some(false),
             }),
             activities: Some(vec!["plan".to_string(), "build".to_string()]),
             author: Some(RecipeAuthorDto {
