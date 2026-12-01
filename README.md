@@ -19,6 +19,103 @@ _Build agents that run anywhere with oi-kit._
 
 </div>
 
+---
+
+> [!NOTE]
+> ### Ben's Goose Fork & Upstream Staging Repository
+>
+> This repository is a fork of official upstream [block/goose](https://github.com/block/goose) (mirrored under [aaif-goose/goose](https://github.com/aaif-goose/goose)).
+>
+> **Core Purpose:**
+> 1. **Upstream Contribution Staging**: Hosts isolated, atomic feature branches authored in accordance with upstream `CONTRIBUTING.md` policies, ready for sequential upstream submission once corresponding issues reach **Ready**.
+> 2. **Daily Driver Runtime (`dev`)**: Integrates all in-flight performance optimizations, fast micro-compaction, multi-slot speculative KV cache warming, and model delegation into a unified, stable daily driver binary.
+
+### Repository Branch Structure
+
+```
+upstream/main (official aaif-goose/goose)
+  │
+  ├── main (this branch: fork tracking upstream/main with fork documentation)
+  │
+  ├── [Atomic Upstream Feature Branches (rebased on upstream/main)]
+  │     ├── fix/hints-ancestor-dedup [PR #2]
+  │     │   └── Deduplicates ancestor .goosehints and AGENTS.md during directory traversal,
+  │     │       preventing 50k–90k+ tokens of redundant prompt prefix accumulation.
+  │     │
+  │     ├── feat/recipe-compaction-threshold [PR #4]
+  │     │   └── Adds optional recipe-level compaction_threshold in recipe settings and ACP protocol
+  │     │       to allow workload-specific context management without global env changes.
+  │     │
+  │     ├── feat/inband-compaction [PR #7]
+  │     │   └── Disables thinking tokens, enforces output token cap, and preserves tools
+  │     │       during in-band compaction turns to retain token-0 hot prefix KV caching (#13575).
+  │     │
+  │     ├── feat/tier0-fast-compaction [PR #5]
+  │     │   └── Deterministic Tier-0 tool output masking (`/compact --fast`), `/slots` multi-slot
+  │     │       KV cache warmer (`🫠`), auto fast-compaction, opportunistic warm swap (< 5 ms),
+  │     │       and delta-based SQLite token accounting.
+  │     │
+  │     ├── fix/openai-compatible-vision-support [PR #8]
+  │     │   └── Detects local OpenAI-compatible vision models (gemma-4, qwen-vl, llava, pixtral)
+  │     │       and adds recipe-level `supports_vision` so images are not silently stripped.
+  │     │
+  │     ├── fix/recipe-max-tokens-and-vision-cap [PR #9]
+  │     │   └── Adds recipe-level `max_tokens` override and a 4096-token safety default for
+  │     │       unrecognized local vision models to prevent unbounded `n_predict = -1` lockups.
+  │     │
+  │     ├── feat/recipe-thinking [PR #10]
+  │     │   └── Adds per-recipe `thinking: Option<bool>` mapped to `ThinkingEffort` so perceptual
+  │     │       recipes (e.g. OCR) can disable thinking without disabling it globally.
+  │     │
+  │     ├── fix/windows-test-warnings [PR #11]
+  │     │   └── Silences Windows-only `unused_imports` and `dead_code` warnings under `#[cfg(unix)]`
+  │     │       in test builds.
+  │     │
+  │     ├── fix/developer-edit-crlf-matching [PR #12]
+  │     │   └── Matches LF `edit` anchors against Windows CRLF files while preserving original
+  │     │       `\r\n` line endings instead of failing with spurious "No match found" errors.
+  │     │
+  │     ├── feat/developer-shell-dialect-guidance [PR #13]
+  │     │   └── Unifies Windows `cmd`, PowerShell (`pwsh`/`powershell`), and POSIX shells behind
+  │     │       a canonical `ShellDialect` enum for instructions, tool descriptions, and truncation notices.
+  │     │
+  │     ├── feat/developer-powershell-turn-efficiency [PR #14]
+  │     │   └── Adds concise PowerShell, ripgrep (`rg`), and surgical `edit` first-try turn-efficiency
+  │     │       guardrails when running under PowerShell (0 token overhead on Unix/cmd).
+  │     │
+  │     ├── fix/summon-delegate-prompt-clarity [PR #15]
+  │     │   └── Replaces ambiguous "call that subagent" wording in `summon.rs` with explicit
+  │     │       `delegate()` phrasing so models don't try to run `@<name>` as a shell command.
+  │     │
+  │     ├── fix/developer-shell-no-color [PR #16]
+  │     │   └── Sets `NO_COLOR=1` and `PYTHONUNBUFFERED=1` in the `developer` shell environment so
+  │     │       PowerShell 7 and Python scripts emit clean, unbuffered plain text.
+  │     │
+  │     └── fix/final-output-premature-nag [PR #17]
+  │         └── Updates `FINAL_OUTPUT_CONTINUATION_MESSAGE` so narration-only turns nudge models
+  │             to invoke a tool if work remains instead of aborting early with `final_output`.
+  │
+  └── dev (Daily Driver Integration Branch, rooted on upstream/main)
+        └── Integrates all 14 atomic feature branches above via sequential `--no-ff` merges.
+        └── This is the branch to build and install for daily interactive and fleet operations.
+```
+
+### Daily Driver Build & Installation
+
+To build and run the integrated daily driver binary:
+```bash
+# Check out the integration branch
+git checkout dev
+
+# Build optimized release binary
+cargo build -p goose-cli --no-default-features --features portable-default --release
+
+# Install to user bin (e.g. ~/.local/bin/goose or ~/.local/bin/goose.exe)
+cp target/release/goose ~/.local/bin/goose
+```
+
+---
+
 
 [oi-kit](https://goose-docs.ai/docs/oi-kit/) provides the reusable Rust components for building agents. [goose](https://goose-docs.ai/docs/quickstart) is a complete agent built with oi-kit: use its desktop app or CLI, or make it the agent backend for your own application over ACP.
 
