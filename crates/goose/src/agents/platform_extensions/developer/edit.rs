@@ -127,6 +127,26 @@ impl Default for EditTools {
 }
 
 fn string_replace(content: &str, before: &str, after: &str) -> Result<String, String> {
+    if content.contains(before) {
+        return string_replace_exact(content, before, after);
+    }
+
+    // On Windows (e.g. Git `core.autocrlf=true`), files use CRLF (`\r\n`) while
+    // JSON tool calls emit LF (`\n`). When an exact match fails on a CRLF file,
+    // retry with CRLF-normalized `before`/`after` so original CRLF line endings
+    // are preserved without forcing whole-file rewrites.
+    if content.contains("\r\n") && before.contains('\n') && !before.contains("\r\n") {
+        let before_crlf = before.replace('\n', "\r\n");
+        if content.contains(&before_crlf) {
+            let after_crlf = after.replace("\r\n", "\n").replace('\n', "\r\n");
+            return string_replace_exact(content, &before_crlf, &after_crlf);
+        }
+    }
+
+    string_replace_exact(content, before, after)
+}
+
+fn string_replace_exact(content: &str, before: &str, after: &str) -> Result<String, String> {
     let matches: Vec<_> = content.match_indices(before).collect();
 
     match matches.len() {
@@ -461,6 +481,66 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join("relative-edit.txt")).unwrap(),
             "after"
+        );
+    }
+
+    #[test]
+    fn test_string_replace_lf_query_matches_crlf_file_and_preserves_crlf() {
+        let content = "line1\r\nline2\r\nline3\r\n";
+        let result = string_replace(content, "line1\nline2", "line1\nline2_updated")
+            .expect("LF before should match CRLF content");
+        assert_eq!(result, "line1\r\nline2_updated\r\nline3\r\n");
+    }
+
+    #[test]
+    fn test_string_replace_crlf_ambiguous_lf_query_reports_multiple_matches() {
+        let content = "dup\r\nitem\r\nsep\r\ndup\r\nitem\r\n";
+        let err = string_replace(content, "dup\nitem", "new\nitem")
+            .expect_err("ambiguous CRLF match must error");
+        assert!(err.contains("Found 2 matches"), "got: {err}");
+        assert!(err.contains("line 1"), "got: {err}");
+        assert!(err.contains("line 4"), "got: {err}");
+    }
+
+    #[test]
+    fn test_string_replace_crlf_noop_lf_query_is_error() {
+        let content = "alpha\r\nbeta\r\n";
+        let err = string_replace(content, "alpha\nbeta", "alpha\nbeta")
+            .expect_err("identical LF before/after on CRLF file must error");
+        assert!(err.contains("No change made"), "got: {err}");
+    }
+
+    #[test]
+    fn test_string_replace_crlf_delete_and_lf_file_preserved() {
+        // Empty `after` deletes the matched CRLF block cleanly.
+        let crlf_deleted = string_replace("a\r\nb\r\nc\r\n", "b\nc\n", "")
+            .expect("empty after should delete CRLF block");
+        assert_eq!(crlf_deleted, "a\r\n");
+
+        // LF files stay LF (no CRLF introduced).
+        let lf_edited = string_replace("a\nb\nc\n", "a\nb", "x\ny")
+            .expect("LF file edit should succeed");
+        assert_eq!(lf_edited, "x\ny\nc\n");
+        assert!(!lf_edited.contains("\r\n"));
+    }
+
+    #[test]
+    fn test_file_edit_crlf_end_to_end() {
+        let dir = setup();
+        let path = dir.path().join("windows.rs");
+        fs::write(&path, "fn main() {\r\n    println!(\"old\");\r\n}\r\n").unwrap();
+        let tools = EditTools::new();
+
+        let result = tools.file_edit(FileEditParams {
+            path: path.to_string_lossy().to_string(),
+            before: "fn main() {\n    println!(\"old\");".to_string(),
+            after: "fn main() {\n    println!(\"new\");".to_string(),
+        });
+
+        assert!(!result.is_error.unwrap_or(false), "got: {}", extract_text(&result));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "fn main() {\r\n    println!(\"new\");\r\n}\r\n"
         );
     }
 }
