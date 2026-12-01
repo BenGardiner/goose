@@ -29,6 +29,11 @@ pub trait MachineSession: MaybeSend + MaybeSync {
     fn reported_context_tokens(&self) -> Option<i64> {
         None
     }
+    /// Read a host-persisted extension/metadata value by key (e.g. rolling
+    /// compaction checkpoint state).
+    fn extension_state(&self, _key: &str) -> Option<&serde_json::Value> {
+        None
+    }
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]

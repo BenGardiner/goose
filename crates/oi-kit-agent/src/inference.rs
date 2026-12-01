@@ -33,6 +33,17 @@ pub struct PreparedInferenceRequest {
     pub additional_messages: Vec<Message>,
 }
 
+/// Snapshot of the live `(system_prompt, tools)` prefix sent during a normal
+/// inference turn, shared with compaction so post-turn rolling checkpoints can
+/// reuse the exact token-0 prefix for hot KV-cache hits.
+#[derive(Debug, Clone)]
+pub struct InferencePrefixSnapshot {
+    pub system_prompt: String,
+    pub tools: Vec<rmcp::model::Tool>,
+}
+
+pub type SharedInferencePrefix = Arc<Mutex<Option<InferencePrefixSnapshot>>>;
+
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait InferenceRequestPreparer<S>: MaybeSend + MaybeSync {
@@ -263,6 +274,13 @@ fn unadvertised_tool_responses(
     (!tool_responses.content.is_empty()).then_some(tool_responses)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct WarmerWiring {
+    controller: Arc<crate::compaction::WarmerController>,
+    prune_config: oi_kit_context_management::prune::PruneConfig,
+    context_limit: usize,
+}
+
 #[derive(Default)]
 struct InferenceOutput {
     accumulator: Conversation,
@@ -274,8 +292,11 @@ pub struct InferenceRunner<'a, S, E> {
     provider: Arc<dyn Provider>,
     model_config: ModelConfig,
     request_preparer: Arc<dyn InferenceRequestPreparer<S> + 'a>,
-    compaction_max_tokens: Option<i32>,
+    compaction_max_tokens: Option<u32>,
     strip_tools_inband: bool,
+    last_prefix: Option<SharedInferencePrefix>,
+    #[cfg(not(target_arch = "wasm32"))]
+    warmer: Option<WarmerWiring>,
     output: Mutex<InferenceOutput>,
     effect: std::marker::PhantomData<fn() -> E>,
 }
@@ -394,6 +415,9 @@ impl<'a, S: MaybeSync, E: InferenceEffect> InferenceRunner<'a, S, E> {
             request_preparer: Arc::new(IdentityInferenceRequestPreparer),
             compaction_max_tokens: None,
             strip_tools_inband: false,
+            last_prefix: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            warmer: None,
             output: Mutex::new(InferenceOutput::default()),
             effect: std::marker::PhantomData,
         }
@@ -401,11 +425,34 @@ impl<'a, S: MaybeSync, E: InferenceEffect> InferenceRunner<'a, S, E> {
 
     pub fn with_compaction_overrides(
         mut self,
-        max_tokens: Option<i32>,
+        max_tokens: Option<u32>,
         strip_tools_inband: bool,
     ) -> Self {
         self.compaction_max_tokens = max_tokens;
         self.strip_tools_inband = strip_tools_inband;
+        self
+    }
+
+    pub fn with_shared_prefix(mut self, prefix: SharedInferencePrefix) -> Self {
+        self.last_prefix = Some(prefix);
+        self
+    }
+
+    /// Attach a per-session compaction cache-head warmer to preempt in-flight
+    /// warm-ups before interactive requests, observe post-turn telemetry, and
+    /// schedule background warm-ups during idle windows.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_warmer(
+        mut self,
+        warmer: Arc<crate::compaction::WarmerController>,
+        prune_config: oi_kit_context_management::prune::PruneConfig,
+        context_limit: usize,
+    ) -> Self {
+        self.warmer = Some(WarmerWiring {
+            controller: warmer,
+            prune_config,
+            context_limit,
+        });
         self
     }
 
@@ -519,6 +566,13 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
         if !should_infer(conversation, messages) {
             return not_applicable();
         }
+
+        // Preempt any in-flight speculative compaction warm-up immediately so
+        // interactive user inference never queues behind background prefills.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(warmer) = &self.warmer {
+            warmer.controller.cancel_in_flight();
+        }
         let mut operation_logs = pending_operation_logs(messages);
         let mut messages_for_provider = messages_for_provider(conversation, messages, false);
         let hide_response = conversation
@@ -528,7 +582,11 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
             .find(|message| message.is_agent_visible())
             .is_some_and(|message| message.metadata.hide_response);
 
+        #[cfg(not(target_arch = "wasm32"))]
         let is_compaction_turn = crate::compaction::awaits_compaction_reply(conversation);
+        #[cfg(target_arch = "wasm32")]
+        let is_compaction_turn = false;
+
         let mut model_config = session
             .thinking_effort()
             .map(|effort| self.model_config.clone().with_thinking_effort(effort))
@@ -537,7 +595,7 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
         if is_compaction_turn {
             model_config = model_config.with_thinking_effort(ThinkingEffort::Off);
             if let Some(max_tokens) = self.compaction_max_tokens {
-                model_config.max_tokens = Some(max_tokens);
+                model_config = model_config.with_max_tokens(Some(max_tokens as i32));
             }
         }
         let span = inference_span(self.provider.as_ref(), &model_config);
@@ -551,6 +609,17 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
                 .request_preparer
                 .prepare(session, conversation, input)
                 .await?;
+
+            if !is_compaction_turn {
+                if let Some(shared_prefix) = &self.last_prefix {
+                    if let Ok(mut guard) = shared_prefix.lock() {
+                        *guard = Some(InferencePrefixSnapshot {
+                            system_prompt: system_prompt.clone(),
+                            tools: tools.clone(),
+                        });
+                    }
+                }
+            }
 
             if is_compaction_turn && self.strip_tools_inband {
                 tools.clear();
@@ -580,6 +649,8 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
                 merge_consecutive_messages_for_request(fixed.messages().clone()),
             );
             let attempt_start = self.output().usage.len();
+            #[cfg(not(target_arch = "wasm32"))]
+            let stream_start = std::time::Instant::now();
             let stream = self
                 .provider
                 .stream(
@@ -619,7 +690,13 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
             });
 
             let mut tool_request_ids = HashSet::new();
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut ttft_ms: Option<u64> = None;
             while let Some(result) = stream.next().await {
+                #[cfg(not(target_arch = "wasm32"))]
+                if ttft_ms.is_none() {
+                    ttft_ms = Some(stream_start.elapsed().as_millis() as u64);
+                }
                 let (msg_opt, usage_opt) = match result {
                     Ok(chunk) => chunk,
                     Err(err) => {
@@ -672,6 +749,56 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
             if !hide_response {
                 self.answer_unadvertised_tool_calls(&tools, emit);
             }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            if !is_compaction_turn && !emit.cancel_token().is_cancelled() {
+                if let Some(warmer) = &self.warmer {
+                    let was_post_fast_compact =
+                        conversation.messages().iter().rev().take(4).any(|m| {
+                            m.as_concat_text()
+                                .starts_with("Fast micro-compaction complete:")
+                                || m.metadata.operation_note("compaction", "auto_fast").is_some()
+                        });
+                    let (input_tokens, cache_read_tokens, has_tool_call, post_turn_messages) = {
+                        let output = self.output();
+                        let last_usage = output.usage.last();
+                        let input_tokens = last_usage
+                            .and_then(|u| u.usage.input_tokens)
+                            .unwrap_or(0)
+                            .max(0) as u64;
+                        let cache_read_tokens = last_usage
+                            .and_then(|u| u.usage.cache_read_input_tokens)
+                            .map(|v| v.max(0) as u64);
+                        let has_tool_call = output
+                            .accumulator
+                            .messages()
+                            .iter()
+                            .any(Message::is_tool_call);
+                        let mut combined = conversation_for_provider.messages().clone();
+                        combined.extend(output.accumulator.messages().iter().cloned());
+                        (input_tokens, cache_read_tokens, has_tool_call, combined)
+                    };
+                    warmer
+                        .controller
+                        .observe_turn(crate::compaction::TurnTelemetry {
+                            input_tokens,
+                            cache_read_tokens,
+                            ttft_ms: ttft_ms.unwrap_or(0),
+                            context_limit: warmer.context_limit,
+                            was_post_fast_compact,
+                        });
+                    if !has_tool_call {
+                        warmer.controller.maybe_spawn_warmup(
+                            &system_prompt,
+                            &tools,
+                            &post_turn_messages,
+                            &warmer.prune_config,
+                            warmer.context_limit,
+                        );
+                    }
+                }
+            }
+
             applied(self.take_output())
         }
         .instrument(span)

@@ -1471,7 +1471,7 @@ async fn warmer_verifies_multi_head_and_warms_pruned_head_with_max_tokens_1() ->
 #[tokio::test]
 async fn warmer_trips_circuit_breaker_after_single_slot_eviction() -> Result<()> {
     let (pipeline, api) = pipeline::test_pipeline_with(ProviderFeatures {
-        cache_read_tokens: Some(40_000),
+        cache_read_tokens: Some(45_000),
         ..ProviderFeatures::default()
     })
     .await?;

@@ -24,6 +24,10 @@ static TEMPLATE_REGISTRY: &[(&str, &str)] = &[
         "Asks the model to summarize the conversation it is in when context limits are reached",
     ),
     (
+        "rolling_checkpoint_request.md",
+        "Asks the model to create an incremental rolling checkpoint for fast compaction",
+    ),
+    (
         "subagent_system.md",
         "System prompt for subagents spawned to handle specific tasks",
     ),

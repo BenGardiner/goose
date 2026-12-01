@@ -1584,14 +1584,21 @@ pub fn display_banner(banners: &[String]) {
 }
 
 pub fn display_context_usage(total_tokens: usize, context_limit: usize) {
+    display_context_usage_with_warm_indicator(total_tokens, context_limit, false);
+}
+
+pub fn format_context_usage_line(
+    total_tokens: usize,
+    context_limit: usize,
+    warm_head_ready: bool,
+) -> String {
     use console::style;
 
     if context_limit == 0 {
-        println!(
+        return format!(
             "  {}",
             style("context usage unavailable (context limit is 0)").dim()
         );
-        return;
     }
 
     let percentage =
@@ -1620,8 +1627,10 @@ pub fn display_context_usage(total_tokens: usize, context_limit: usize) {
         }
     }
 
-    println!(
-        "  {} {} {}",
+    let warm_badge = if warm_head_ready { " 🫠" } else { "" };
+
+    format!(
+        "  {} {} {}{}",
         colored_bar,
         style(format!("{}%", percentage)).dim(),
         style(format!(
@@ -1630,6 +1639,18 @@ pub fn display_context_usage(total_tokens: usize, context_limit: usize) {
             format_tokens(context_limit)
         ))
         .dim(),
+        warm_badge,
+    )
+}
+
+pub fn display_context_usage_with_warm_indicator(
+    total_tokens: usize,
+    context_limit: usize,
+    warm_head_ready: bool,
+) {
+    println!(
+        "{}",
+        format_context_usage_line(total_tokens, context_limit, warm_head_ready)
     );
 }
 

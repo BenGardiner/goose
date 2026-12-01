@@ -38,6 +38,18 @@ impl CompactionEffect for GooseEffect {
     fn compact(conversation: oi_kit_providers::conversation::Conversation) -> Self {
         GooseEffect::CompactConversation(conversation)
     }
+
+    fn set_extension_state(key: &'static str, value: serde_json::Value) -> Option<Self> {
+        if key == oi_kit_agent::compaction::ROLLING_CHECKPOINT_EXTENSION_KEY {
+            Some(GooseEffect::SetExtensionState {
+                extension_name: oi_kit_agent::compaction::ROLLING_CHECKPOINT_EXTENSION_NAME,
+                version: oi_kit_agent::compaction::ROLLING_CHECKPOINT_VERSION,
+                value,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 fn prepare_tool_requests(message: &mut Message, advertised_tools: &[rmcp::model::Tool]) {

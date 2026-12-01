@@ -7,6 +7,7 @@ use tracing::warn;
 
 use crate::format::format_message_for_compacting;
 use crate::model::{CompactionModel, TokenEstimator};
+use crate::prune::{prune_messages_for_compaction, PruneConfig};
 use crate::structured::StructuredSummary;
 use crate::templates::{render, Templates};
 
@@ -124,17 +125,48 @@ async fn ensure_usage_tokens(
 
 /// Retries with progressively more tool responses removed when the summarizer
 /// itself overflows its context window.
+///
+/// Applies Tier 0 deterministic observation masking ([`PruneConfig::default`])
+/// before rendering the conversation history.
 pub async fn summarize(
     model: &dyn CompactionModel,
     estimator: Option<&dyn TokenEstimator>,
     templates: &Templates,
     messages: &[Message],
 ) -> Result<Summary> {
+    summarize_with_config(
+        model,
+        estimator,
+        templates,
+        messages,
+        Some(&PruneConfig::default()),
+    )
+    .await
+}
+
+/// Like [`summarize`], but allows customizing or disabling (`None`) Tier 0
+/// pre-pruning of the transcript before rendering the compaction prompt.
+pub async fn summarize_with_config(
+    model: &dyn CompactionModel,
+    estimator: Option<&dyn TokenEstimator>,
+    templates: &Templates,
+    messages: &[Message],
+    prune: Option<&PruneConfig>,
+) -> Result<Summary> {
+    let pruned_owned;
+    let working_messages: &[Message] = match prune {
+        Some(config) => {
+            pruned_owned = prune_messages_for_compaction(messages, config).messages;
+            &pruned_owned
+        }
+        None => messages,
+    };
+
     let request = vec![Message::user().with_text(SUMMARIZE_REQUEST_TEXT)];
-    let has_tool_responses = messages.iter().any(has_tool_response);
+    let has_tool_responses = working_messages.iter().any(has_tool_response);
 
     for (attempt, &remove_percent) in REMOVAL_PERCENTAGES.iter().enumerate() {
-        let filtered = filter_tool_responses(messages, remove_percent);
+        let filtered = filter_tool_responses(working_messages, remove_percent);
         let context = SummarizeContext {
             messages: filtered
                 .iter()
