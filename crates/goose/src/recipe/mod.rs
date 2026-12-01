@@ -96,7 +96,7 @@ pub struct Author {
     pub metadata: Option<String>, // any additional metadata for the author
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goose_provider: Option<String>,
@@ -109,6 +109,9 @@ pub struct Settings {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<usize>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction_threshold: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -832,5 +835,37 @@ isGlobal: true"#;
             error_msg,
             "settings.temperature: invalid type: string \"not_a_number\", expected f32"
         );
+    }
+
+    #[test]
+    fn test_recipe_settings_compaction_threshold() {
+        let content = r#"{
+            "version": "1.0.0",
+            "title": "Test Compaction",
+            "description": "Test recipe compaction threshold",
+            "instructions": "Test instructions",
+            "settings": {
+                "compaction_threshold": 0.55
+            }
+        }"#;
+
+        let recipe = Recipe::from_content(content).expect("recipe should parse");
+        let settings = recipe.settings.expect("settings should exist");
+        assert_eq!(settings.compaction_threshold, Some(0.55));
+    }
+
+    #[test]
+    fn test_recipe_settings_compaction_threshold_yaml() {
+        let yaml = r#"
+version: 1.0.0
+title: "Test Recipe"
+description: "A recipe with compaction threshold"
+instructions: "Test instructions"
+settings:
+  compaction_threshold: 0.55
+"#;
+        let recipe = Recipe::from_content(yaml).expect("yaml recipe should parse");
+        let settings = recipe.settings.expect("settings should exist");
+        assert_eq!(settings.compaction_threshold, Some(0.55));
     }
 }

@@ -130,6 +130,8 @@ pub struct TurnSettings {
     pub compaction_threshold: f64,
     pub compaction_token_limit: usize,
     pub standalone_compaction: bool,
+    pub compaction_config: oi_kit_agent::compaction::CompactionConfig,
+    pub warmer_config: oi_kit_agent::compaction::WarmerConfig,
     /// `None` derives it from the context limit.
     pub tool_call_cutoff: Option<usize>,
     pub auto_effort: Option<Arc<dyn Operation<Session, GooseEffect>>>,
@@ -178,6 +180,12 @@ impl TurnSettings {
             standalone_compaction: config
                 .get_param::<bool>("GOOSE_STANDALONE_COMPACTION")
                 .unwrap_or(false),
+            compaction_config: crate::context_mgmt::compaction_config_from_config(
+                config
+                    .get_param::<bool>("GOOSE_STANDALONE_COMPACTION")
+                    .unwrap_or(false),
+            ),
+            warmer_config: crate::context_mgmt::warmer_config_from_config(),
             tool_call_cutoff: config.get_param::<usize>("GOOSE_TOOL_CALL_CUTOFF").ok(),
             auto_effort: auto_effort_from_config(provider, model_config),
             context_relevance: crate::agents::state_machine_builder::context_relevance_provider(
@@ -761,6 +769,34 @@ impl StateMachineServices {
         crate::agents::provider_manager::model_config_for(&session)
     }
 
+    /// Return `true` when the session's async compaction warmer has a warm
+    /// `/compact --fast` KV head parked in cache.
+    pub fn compact_cache_warm(&self, session_id: &str) -> bool {
+        self.runtime.warmer_has_warm_head(session_id)
+    }
+
+    /// Invalidate any warmed KV head (e.g. after a compaction command).
+    pub fn invalidate_compact_cache_warm(&self, session_id: &str) {
+        self.runtime.invalidate_warmer_head(session_id);
+    }
+
+    /// Return the session's current compaction warmer state, if initialized.
+    pub fn compact_warmer_state(
+        &self,
+        session_id: &str,
+    ) -> Option<oi_kit_agent::compaction::WarmerState> {
+        self.runtime.warmer_state(session_id)
+    }
+
+    /// Set the session's compaction warmer state directly.
+    pub fn set_compact_warmer_state(
+        &self,
+        session_id: &str,
+        state: oi_kit_agent::compaction::WarmerState,
+    ) {
+        self.runtime.set_warmer_state(session_id, state);
+    }
+
     pub(super) async fn effective_model_config_for_session(
         &self,
         session_id: &str,
@@ -918,8 +954,24 @@ impl StateMachineServices {
             None => TurnSettings::from_config(provider.as_ref(), &model_config),
         };
         let max_turns = session_config.max_turns.unwrap_or(settings.max_turns);
+        let recipe_compaction_threshold = match self
+            .session_manager
+            .get_session(&session_config.id, false)
+            .await
+        {
+            Ok(session) => session
+                .recipe
+                .as_ref()
+                .and_then(|r| r.settings.as_ref())
+                .and_then(|s| s.compaction_threshold)
+                .filter(|&t| t > 0.0 && t <= 1.0),
+            Err(_) => None,
+        };
+
+        let effective_threshold =
+            recipe_compaction_threshold.unwrap_or(settings.compaction_threshold);
         let compaction_threshold = crate::context_mgmt::capped_compaction_threshold(
-            settings.compaction_threshold,
+            effective_threshold,
             settings.compaction_token_limit,
             context_limit,
         );
@@ -927,12 +979,52 @@ impl StateMachineServices {
             crate::context_mgmt::compute_tool_call_cutoff(context_limit, compaction_threshold)
         });
 
+        let mut compaction_config = settings.compaction_config;
+        if settings.standalone_compaction
+            && compaction_config.mode == oi_kit_agent::compaction::CompactionMode::InBand
+        {
+            compaction_config.mode = oi_kit_agent::compaction::CompactionMode::Standalone;
+        }
+
+        let warmer = if provider.manages_own_context() {
+            None
+        } else {
+            let endpoint_host = provider.endpoint_host().map(str::to_string);
+            let warmer_key = format!(
+                "{}|{}|{}|{:?}",
+                provider.get_name(),
+                endpoint_host.as_deref().unwrap_or(""),
+                model_config.model_name,
+                settings.warmer_config.mode,
+            );
+            let warmer_config = settings.warmer_config;
+            let provider_for_warmer = Arc::clone(&provider);
+            let model_for_warmer = model_config.clone();
+            Some(self.runtime.warmer(&session_config.id, &warmer_key, || {
+                let provider_name = provider_for_warmer.get_name().to_string();
+                Arc::new(oi_kit_agent::compaction::WarmerController::new(
+                    warmer_config,
+                    provider_name,
+                    endpoint_host,
+                    Some(Arc::new(crate::context_mgmt::LlamaServerSlotProbe::new())),
+                    Arc::new(crate::context_mgmt::GooseWarmupExecutor::new(
+                        provider_for_warmer,
+                        model_for_warmer,
+                    )),
+                ))
+            }))
+        };
+
+        let shared_prefix = self.runtime.shared_prefix(&session_config.id);
+
         build_state_machine(StateMachineConfig {
             provider,
             model_config,
             context_limit,
             compaction_threshold,
-            standalone_compaction: settings.standalone_compaction,
+            compaction_config,
+            warmer,
+            shared_prefix,
             tool_call_cutoff,
             tool_pair_summarization: settings.tool_pair_summarization,
             defer_tools: settings.defer_tools,
