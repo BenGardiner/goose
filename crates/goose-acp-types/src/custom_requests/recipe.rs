@@ -80,6 +80,8 @@ pub struct RecipeSettingsDto {
     pub max_turns: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]

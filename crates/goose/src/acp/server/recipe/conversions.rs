@@ -109,6 +109,7 @@ impl From<RecipeSettingsDto> for Settings {
             temperature: dto.temperature,
             max_turns: dto.max_turns,
             compaction_threshold: dto.compaction_threshold,
+            supports_vision: dto.supports_vision,
         }
     }
 }
@@ -121,6 +122,7 @@ impl From<Settings> for RecipeSettingsDto {
             temperature: settings.temperature,
             max_turns: settings.max_turns,
             compaction_threshold: settings.compaction_threshold,
+            supports_vision: settings.supports_vision,
         }
     }
 }
@@ -535,6 +537,7 @@ mod tests {
                 temperature: Some(0.2),
                 max_turns: Some(4),
                 compaction_threshold: Some(0.55),
+                supports_vision: Some(true),
             }),
             activities: Some(vec!["plan".to_string(), "build".to_string()]),
             author: Some(RecipeAuthorDto {
