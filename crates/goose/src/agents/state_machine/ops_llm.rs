@@ -102,6 +102,10 @@ impl Provider for GooseInferenceProvider {
         self.inner.get_name()
     }
 
+    fn endpoint_host(&self) -> Option<&str> {
+        self.inner.endpoint_host()
+    }
+
     fn provider_session_id(&self) -> Option<String> {
         self.inner.provider_session_id()
     }

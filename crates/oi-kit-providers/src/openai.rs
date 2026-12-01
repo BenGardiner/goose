@@ -591,6 +591,27 @@ impl OpenAiProvider {
                     }
                 }
             }
+
+            if !self.native_openai && model_config.thinking_effort() == Some(ThinkingEffort::Off) {
+                // llama-server / Lemonade / vLLM Qwen3+ Jinja templates read
+                // chat_template_kwargs.enable_thinking. Setting this only affects
+                // the generation boundary, preserving 100% of the prompt KV cache.
+                let kwargs = obj
+                    .entry("chat_template_kwargs".to_string())
+                    .or_insert_with(|| json!({}));
+                if let Some(kwargs_obj) = kwargs.as_object_mut() {
+                    kwargs_obj
+                        .entry("enable_thinking".to_string())
+                        .or_insert(json!(false));
+                }
+                if !Self::PROVIDERS_NEEDING_STANDARD_CHAT_PARAMS.contains(&self.name.as_str())
+                    && !Self::PROVIDERS_NEEDING_REASONING_EFFORT_MAPPING
+                        .contains(&self.name.as_str())
+                {
+                    obj.entry("reasoning_effort".to_string())
+                        .or_insert(json!("none"));
+                }
+            }
         }
 
         payload
@@ -763,6 +784,10 @@ impl ProviderDescriptor for OpenAiProvider {
 impl Provider for OpenAiProvider {
     fn get_name(&self) -> &str {
         &self.name
+    }
+
+    fn endpoint_host(&self) -> Option<&str> {
+        Some(self.api_client.host())
     }
 
     async fn refresh_credentials(&self) -> Result<(), ProviderError> {
@@ -2091,5 +2116,109 @@ mod tests {
                 .any(|model| model.name == "gpt-4"),
             "registry-only list should include models the old hardcoded list had drifted past"
         );
+    }
+
+    #[test]
+    fn compat_thinking_off_injects_enable_thinking_false_and_reasoning_effort_none() {
+        let provider = make_provider_with_custom_models(
+            "http://127.0.0.1:13305",
+            "api/v1/chat/completions",
+            vec!["Qwen3.8-35B-A3B".to_string()],
+        );
+        let model_config =
+            ModelConfig::new("Qwen3.8-35B-A3B").with_thinking_effort(ThinkingEffort::Off);
+        let payload = json!({
+            "model": "Qwen3.8-35B-A3B",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        let sanitized = provider.sanitize_request_for_compat(payload, &model_config);
+        assert_eq!(
+            sanitized["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
+        assert_eq!(sanitized["reasoning_effort"], json!("none"));
+    }
+
+    #[test]
+    fn compat_thinking_off_preserves_existing_chat_template_kwargs() {
+        let provider = make_provider_with_custom_models(
+            "http://127.0.0.1:13305",
+            "api/v1/chat/completions",
+            vec!["Qwen3.8-35B-A3B".to_string()],
+        );
+        let model_config =
+            ModelConfig::new("Qwen3.8-35B-A3B").with_thinking_effort(ThinkingEffort::Off);
+        let payload = json!({
+            "model": "Qwen3.8-35B-A3B",
+            "chat_template_kwargs": {
+                "add_generation_prompt": true
+            },
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        let sanitized = provider.sanitize_request_for_compat(payload, &model_config);
+        assert_eq!(
+            sanitized["chat_template_kwargs"]["add_generation_prompt"],
+            json!(true)
+        );
+        assert_eq!(
+            sanitized["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
+        assert_eq!(sanitized["reasoning_effort"], json!("none"));
+    }
+
+    #[test]
+    fn native_openai_and_standard_chat_params_unaffected_by_compat_thinking_off() {
+        let mut native = make_provider_with_custom_models(
+            "https://api.openai.com",
+            "v1/chat/completions",
+            vec!["gpt-4o".to_string()],
+        );
+        native.native_openai = true;
+        native.name = OPEN_AI_PROVIDER_NAME.to_string();
+
+        let model_config = ModelConfig::new("gpt-4o").with_thinking_effort(ThinkingEffort::Off);
+        let payload = json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        let sanitized_native = native.sanitize_request_for_compat(payload.clone(), &model_config);
+        assert!(sanitized_native.get("chat_template_kwargs").is_none());
+        assert!(sanitized_native.get("reasoning_effort").is_none());
+
+        let mut standard_chat = make_provider_with_custom_models(
+            "https://example.invalid",
+            "v1/chat/completions",
+            vec!["custom-model".to_string()],
+        );
+        standard_chat.name = OpenAiProvider::PROVIDERS_NEEDING_STANDARD_CHAT_PARAMS[0].to_string();
+        let sanitized_std = standard_chat.sanitize_request_for_compat(payload, &model_config);
+        assert_eq!(
+            sanitized_std["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
+        assert!(sanitized_std.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn endpoint_host_distinguishes_native_openai_and_local_compat_host() {
+        let mut native = make_provider_with_custom_models(
+            "https://api.openai.com",
+            "v1/chat/completions",
+            vec!["gpt-4o".to_string()],
+        );
+        native.native_openai = true;
+        native.name = OPEN_AI_PROVIDER_NAME.to_string();
+        assert_eq!(native.endpoint_host(), Some("https://api.openai.com"));
+
+        let local = make_provider_with_custom_models(
+            "http://127.0.0.1:13305",
+            "api/v1/chat/completions",
+            vec!["Qwen3.8-35B-A3B".to_string()],
+        );
+        assert_eq!(local.endpoint_host(), Some("http://127.0.0.1:13305"));
     }
 }
