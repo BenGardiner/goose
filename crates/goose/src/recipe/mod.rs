@@ -115,6 +115,9 @@ pub struct Settings {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_vision: Option<bool>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<i32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

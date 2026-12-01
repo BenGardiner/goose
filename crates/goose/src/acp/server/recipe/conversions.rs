@@ -110,6 +110,7 @@ impl From<RecipeSettingsDto> for Settings {
             max_turns: dto.max_turns,
             compaction_threshold: dto.compaction_threshold,
             supports_vision: dto.supports_vision,
+            max_tokens: dto.max_tokens,
         }
     }
 }
@@ -123,6 +124,7 @@ impl From<Settings> for RecipeSettingsDto {
             max_turns: settings.max_turns,
             compaction_threshold: settings.compaction_threshold,
             supports_vision: settings.supports_vision,
+            max_tokens: settings.max_tokens,
         }
     }
 }
@@ -538,6 +540,7 @@ mod tests {
                 max_turns: Some(4),
                 compaction_threshold: Some(0.55),
                 supports_vision: Some(true),
+                max_tokens: Some(2048),
             }),
             activities: Some(vec!["plan".to_string(), "build".to_string()]),
             author: Some(RecipeAuthorDto {

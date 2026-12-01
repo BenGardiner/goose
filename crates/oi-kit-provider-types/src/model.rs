@@ -210,6 +210,16 @@ impl ModelConfig {
                         .contains(&crate::canonical::Modality::Image),
                 )
             }
+        } else if (provider_name == "openai"
+            || provider_name == "ollama"
+            || provider_name == "local"
+            || provider_name.starts_with("custom_"))
+            && self.max_tokens.is_none()
+        {
+            let name = self.model_name.to_lowercase();
+            if name.contains("gemma-4") || name.contains("vision") || name.contains("-vl") {
+                self.max_tokens = Some(4096);
+            }
         }
 
         self

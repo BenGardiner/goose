@@ -1390,6 +1390,10 @@ impl SummonClient {
             model_config.supports_vision = Some(vision);
         }
 
+        if let Some(tokens) = recipe.settings.as_ref().and_then(|s| s.max_tokens) {
+            model_config.max_tokens = Some(tokens);
+        }
+
         Ok(model_config)
     }
 
@@ -2709,6 +2713,36 @@ You review code."#;
             .expect("resolve_model_config");
 
         assert_eq!(resolved.supports_vision, Some(true));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_resolve_model_config_recipe_max_tokens() {
+        let _env = env_lock::lock_env([
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+            ("GOOSE_SUBAGENT_MODEL", None::<&str>),
+        ]);
+
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let params = DelegateParams::default();
+        let mut recipe = empty_recipe();
+        recipe.settings = Some(crate::recipe::Settings {
+            max_tokens: Some(2048),
+            ..Default::default()
+        });
+
+        let resolved = client
+            .resolve_model_config(
+                &params,
+                &recipe,
+                &session_with(parent_config()),
+                PROVIDER,
+                None,
+            )
+            .expect("resolve_model_config");
+
+        assert_eq!(resolved.max_tokens, Some(2048));
     }
 
     #[tokio::test]
