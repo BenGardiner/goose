@@ -949,12 +949,7 @@ impl SummonClient {
         let max_turns = subagent_config.max_turns;
         recipe
             .settings
-            .get_or_insert(Settings {
-                goose_provider: None,
-                goose_model: None,
-                temperature: None,
-                max_turns: None,
-            })
+            .get_or_insert_with(Settings::default)
             .max_turns = Some(max_turns);
         if recipe.response.is_none() {
             recipe.response = Some(Response {
@@ -1215,7 +1210,7 @@ impl SummonClient {
             goose_model: Some(m),
             goose_provider: params.provider.clone(),
             temperature: params.temperature,
-            max_turns: None,
+            ..Default::default()
         });
 
         let mut builder = Recipe::builder()
@@ -1389,6 +1384,15 @@ impl SummonClient {
             model_config = model_config.with_temperature(Some(temp));
         } else if let Some(temp) = recipe.settings.as_ref().and_then(|s| s.temperature) {
             model_config = model_config.with_temperature(Some(temp));
+        }
+
+        if let Some(thinking) = recipe.settings.as_ref().and_then(|s| s.thinking) {
+            let effort = if thinking {
+                oi_kit_providers::thinking::ThinkingEffort::Medium
+            } else {
+                oi_kit_providers::thinking::ThinkingEffort::Off
+            };
+            model_config = model_config.with_thinking_effort(effort);
         }
 
         Ok(model_config)
@@ -2568,10 +2572,8 @@ You review code."#;
             };
             let mut recipe = empty_recipe();
             recipe.settings = Some(Settings {
-                goose_provider: None,
-                goose_model: None,
-                temperature: None,
                 max_turns: recipe_limit,
+                ..Default::default()
             });
             assert_eq!(
                 SummonClient::resolve_max_turns(&params, &recipe, &config),
@@ -2682,6 +2684,46 @@ You review code."#;
         assert_eq!(resolved.model_name, OVERRIDE_MODEL);
         assert_eq!(resolved.max_tokens, overridden.max_tokens);
         assert_eq!(resolved.reasoning, overridden.reasoning);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_resolve_model_config_recipe_thinking() {
+        let _env = env_lock::lock_env([
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+            ("GOOSE_SUBAGENT_MODEL", None::<&str>),
+        ]);
+
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let params = DelegateParams::default();
+
+        for (thinking, expected) in [
+            (false, oi_kit_providers::thinking::ThinkingEffort::Off),
+            (true, oi_kit_providers::thinking::ThinkingEffort::Medium),
+        ] {
+            let mut recipe = empty_recipe();
+            recipe.settings = Some(crate::recipe::Settings {
+                thinking: Some(thinking),
+                ..Default::default()
+            });
+
+            let resolved = client
+                .resolve_model_config(
+                    &params,
+                    &recipe,
+                    &session_with(parent_config()),
+                    PROVIDER,
+                    None,
+                )
+                .expect("resolve_model_config");
+
+            assert_eq!(
+                resolved.thinking_effort(),
+                Some(expected),
+                "thinking={thinking}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2805,10 +2847,8 @@ You review code."#;
         let client = SummonClient::new(create_test_context()).unwrap();
         let mut recipe = empty_recipe();
         recipe.settings = Some(crate::recipe::Settings {
-            goose_provider: None,
             goose_model: Some("recipe-model".to_string()),
-            temperature: None,
-            max_turns: None,
+            ..Default::default()
         });
         let result = client
             .resolve_model_config(
@@ -2840,9 +2880,7 @@ You review code."#;
         let mut recipe = empty_recipe();
         recipe.settings = Some(crate::recipe::Settings {
             goose_provider: Some(PROVIDER.to_string()),
-            goose_model: None,
-            temperature: None,
-            max_turns: None,
+            ..Default::default()
         });
         let (provider_name, _) = client
             .resolve_provider_config(
@@ -2873,9 +2911,7 @@ You review code."#;
         let mut recipe = empty_recipe();
         recipe.settings = Some(crate::recipe::Settings {
             goose_provider: Some(PROVIDER.to_string()),
-            goose_model: None,
-            temperature: None,
-            max_turns: None,
+            ..Default::default()
         });
         let session = crate::session::Session::default();
         let (_, result) = client
