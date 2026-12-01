@@ -127,6 +127,36 @@ fn shell_basename(shell: &str) -> String {
         .to_string()
 }
 
+/// Canonical shell dialect derived from the configured shell executable name.
+///
+/// Centralizes command-invocation flags, tool descriptions, developer
+/// instructions, and truncation recovery notices so Windows `cmd`,
+/// PowerShell (`pwsh`/`powershell`), and POSIX shells (`bash`/`sh`/`zsh`)
+/// never receive contradictory syntax guidance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ShellDialect {
+    PowerShell,
+    Cmd,
+    Posix,
+}
+
+impl ShellDialect {
+    #[cfg(test)]
+    pub(crate) const ALL: [ShellDialect; 3] = [
+        ShellDialect::PowerShell,
+        ShellDialect::Cmd,
+        ShellDialect::Posix,
+    ];
+
+    pub(crate) fn from_shell_name(shell_name: &str) -> Self {
+        match shell_name.to_ascii_lowercase().as_str() {
+            "pwsh" | "powershell" => Self::PowerShell,
+            "cmd" => Self::Cmd,
+            _ => Self::Posix,
+        }
+    }
+}
+
 /// Basename of the shell the `shell` tool will invoke, for use in the tool
 /// description so the LLM knows which dialect to write.
 #[cfg(windows)]
@@ -137,6 +167,10 @@ pub fn shell_display_name() -> String {
 #[cfg(not(windows))]
 pub fn shell_display_name() -> String {
     shell_basename(&unix_shell())
+}
+
+pub(crate) fn active_shell_dialect() -> ShellDialect {
+    ShellDialect::from_shell_name(&shell_display_name())
 }
 
 /// The shell tool runs commands with `-c "..."`, and LLMs routinely emit
@@ -257,7 +291,7 @@ impl ShellTool {
         }
 
         #[cfg(windows)]
-        if shell_basename(&windows_shell()) == "cmd" && params.command.contains(['\n', '\r']) {
+        if active_shell_dialect() == ShellDialect::Cmd && params.command.contains(['\n', '\r']) {
             return Self::error_result(
                 "cmd.exe silently truncates commands at newlines — only the first line executes, \
                  with exit code 0. Use `&` to chain commands on one line \
@@ -552,17 +586,17 @@ async fn build_shell_command(
     #[cfg(windows)]
     let mut command = {
         let shell = windows_shell();
-        let shell_stem = shell_basename(&shell);
+        let dialect = ShellDialect::from_shell_name(&shell_basename(&shell));
         let mut command = tokio::process::Command::new(&shell);
-        match shell_stem.as_str() {
-            "pwsh" | "powershell" => {
+        match dialect {
+            ShellDialect::PowerShell => {
                 command.args(["-NoProfile", "-NonInteractive", "-Command", command_line]);
             }
-            "cmd" => {
+            ShellDialect::Cmd => {
                 command.arg("/C").raw_arg(command_line);
             }
             // POSIX-like shells (bash, zsh, etc.) on Windows (e.g. Cygwin/MSYS2)
-            _ => {
+            ShellDialect::Posix => {
                 command.args(["-c", command_line]);
             }
         }
@@ -719,14 +753,22 @@ async fn collect_tagged_lines(
     Ok(())
 }
 
-/// Build a human-readable truncation notice with platform-appropriate commands.
+/// Build a human-readable truncation notice with dialect-appropriate commands.
 fn truncation_notice(info: &TruncationInfo) -> String {
+    truncation_notice_for_dialect(info, active_shell_dialect())
+}
+
+fn truncation_notice_for_dialect(info: &TruncationInfo, dialect: ShellDialect) -> String {
     let path = info.path.display();
-    let commands = if cfg!(windows) {
-        "PowerShell commands like `Get-Content -TotalCount 200`, `Select-String`, or \
-         `Get-Content | Select-Object -Skip 100 -First 100`"
-    } else {
-        "shell commands like `head`, `tail`, or `sed -n '100,200p'`"
+    let commands = match dialect {
+        ShellDialect::PowerShell => {
+            "PowerShell commands like `Get-Content -TotalCount 200`, `Select-String`, or \
+             `Get-Content | Select-Object -Skip 100 -First 100`"
+        }
+        ShellDialect::Cmd => {
+            "commands like `findstr`, `more`, or `powershell -NoProfile -Command \"Get-Content '<path>' | Select-Object -Skip 100 -First 100\"`"
+        }
+        ShellDialect::Posix => "shell commands like `head`, `tail`, or `sed -n '100,200p'`",
     };
     format!(
         "[{reason} Full output saved to {path}. \
@@ -1192,7 +1234,9 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
+    #[serial_test::serial]
     async fn cmd_rejects_newline_in_command() {
+        let _env = env_lock::lock_env([("GOOSE_SHELL", None::<&str>)]);
         for command in ["echo a\necho b", "echo a\r\necho b", "echo a\recho b"] {
             let tool = ShellTool::new().unwrap();
             let result = tool
@@ -1312,5 +1356,53 @@ mod tests {
             "killed process should have no exit code"
         );
         assert!(extract_text(&result).contains("Command timed out after 1 seconds"));
+    }
+
+    #[test]
+    fn shell_dialect_parses_all_shell_names_case_insensitively() {
+        for (name, expected) in [
+            ("pwsh", ShellDialect::PowerShell),
+            ("PWSH", ShellDialect::PowerShell),
+            ("powershell", ShellDialect::PowerShell),
+            ("PowerShell", ShellDialect::PowerShell),
+            ("cmd", ShellDialect::Cmd),
+            ("CMD", ShellDialect::Cmd),
+            ("bash", ShellDialect::Posix),
+            ("sh", ShellDialect::Posix),
+            ("zsh", ShellDialect::Posix),
+            ("", ShellDialect::Posix),
+        ] {
+            assert_eq!(
+                ShellDialect::from_shell_name(name),
+                expected,
+                "shell_name={name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncation_notice_matches_every_shell_dialect() {
+        let info = TruncationInfo {
+            path: PathBuf::from("/tmp/out.txt"),
+            reason: "Output exceeded 2000 line limit.".to_string(),
+        };
+        for dialect in ShellDialect::ALL {
+            let notice = truncation_notice_for_dialect(&info, dialect);
+            assert!(notice.contains("Full output saved to"));
+            match dialect {
+                ShellDialect::PowerShell => {
+                    assert!(notice.contains("Get-Content"));
+                    assert!(!notice.contains("sed -n"));
+                }
+                ShellDialect::Cmd => {
+                    assert!(notice.contains("findstr"));
+                    assert!(!notice.contains("sed -n"));
+                }
+                ShellDialect::Posix => {
+                    assert!(notice.contains("sed -n"));
+                    assert!(!notice.contains("Get-Content"));
+                }
+            }
+        }
     }
 }
