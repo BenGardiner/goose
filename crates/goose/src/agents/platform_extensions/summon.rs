@@ -954,6 +954,7 @@ impl SummonClient {
                 goose_model: None,
                 temperature: None,
                 max_turns: None,
+                compaction_threshold: None,
             })
             .max_turns = Some(max_turns);
         if recipe.response.is_none() {
@@ -1216,6 +1217,7 @@ impl SummonClient {
             goose_provider: params.provider.clone(),
             temperature: params.temperature,
             max_turns: None,
+            compaction_threshold: None,
         });
 
         let mut builder = Recipe::builder()
@@ -2572,6 +2574,7 @@ You review code."#;
                 goose_model: None,
                 temperature: None,
                 max_turns: recipe_limit,
+                compaction_threshold: None,
             });
             assert_eq!(
                 SummonClient::resolve_max_turns(&params, &recipe, &config),
@@ -2809,6 +2812,7 @@ You review code."#;
             goose_model: Some("recipe-model".to_string()),
             temperature: None,
             max_turns: None,
+            compaction_threshold: None,
         });
         let result = client
             .resolve_model_config(
@@ -2843,6 +2847,7 @@ You review code."#;
             goose_model: None,
             temperature: None,
             max_turns: None,
+            compaction_threshold: None,
         });
         let (provider_name, _) = client
             .resolve_provider_config(
@@ -2876,6 +2881,7 @@ You review code."#;
             goose_model: None,
             temperature: None,
             max_turns: None,
+            compaction_threshold: None,
         });
         let session = crate::session::Session::default();
         let (_, result) = client

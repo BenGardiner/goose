@@ -955,8 +955,24 @@ impl StateMachineServices {
             None => TurnSettings::from_config(provider.as_ref(), &model_config),
         };
         let max_turns = session_config.max_turns.unwrap_or(settings.max_turns);
+        let recipe_compaction_threshold = match self
+            .session_manager
+            .get_session(&session_config.id, false)
+            .await
+        {
+            Ok(session) => session
+                .recipe
+                .as_ref()
+                .and_then(|r| r.settings.as_ref())
+                .and_then(|s| s.compaction_threshold)
+                .filter(|&t| t > 0.0 && t <= 1.0),
+            Err(_) => None,
+        };
+
+        let effective_threshold =
+            recipe_compaction_threshold.unwrap_or(settings.compaction_threshold);
         let compaction_threshold = crate::context_mgmt::capped_compaction_threshold(
-            settings.compaction_threshold,
+            effective_threshold,
             settings.compaction_token_limit,
             context_limit,
         );
