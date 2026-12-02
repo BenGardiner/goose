@@ -283,6 +283,9 @@ async fn nudges_the_model_when_the_turn_ends_without_a_call() {
         messages[0].as_concat_text(),
         FINAL_OUTPUT_CONTINUATION_MESSAGE
     );
+    assert!(messages[0].as_concat_text().contains("invoke the required tool now"));
+    assert!(messages[0].as_concat_text().contains("`final_output`"));
+    assert!(!messages[0].as_concat_text().contains("MUST call the `final_output` tool NOW"));
     assert!(!messages[0].is_user_visible());
 }
 
