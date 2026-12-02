@@ -42,6 +42,40 @@ pub struct DeveloperClient {
     image_tool: Arc<ImageTool>,
 }
 
+fn powershell_turn_efficiency_section(has_rg: bool) -> String {
+    let rg_rules = if has_rg {
+        indoc! {"
+            Ripgrep (`rg`) rules:
+            - Never pass `-r` to `rg` (`rg` is recursive by default; `-r` means `--replace` and fails).
+            - In `rg`, `|` is alternation (never escape as `\\|`, which matches a literal pipe); always quote patterns containing `|` or `&` (e.g. `rg -n \"foo|bar\" path/`).
+            - For file discovery, use `rg --files -g \"*name*\"` or `rg --files | rg -i \"name\"` (positional args after `--files` are directories, not patterns).
+            - Use `rg -F 'literal'` for strings containing regex symbols; if a punctuation-heavy query returns 0 matches, drop punctuation and retry with a 2-3 word anchor.
+        "}
+    } else {
+        ""
+    };
+
+    format!(
+        "\n\nPowerShell & editing efficiency rules:\n\
+         - Set env vars with `$env:VAR=\"val\"; cmd` (never POSIX `VAR=val cmd`).\n\
+         - Quote paths containing spaces (`& \"path/to/exe\"` to invoke quoted executables) and prefer forward slashes `/` to avoid backslash escape corruption.\n\
+         - Use `Get-Content -Head/-Tail`, `Select-Object -First/-Last/-Skip`, `Select-String`, `Measure-Object -Line`, `Test-Path`, and `New-Item -ItemType Directory -Force -Path a,b` (not `mkdir -p a b`) instead of missing Unix tools (`head`, `tail`, `wc`, `grep`, `sed`, `awk`) or non-existent cmdlets (`Get-Lines`, `Get-Line`, `Take`).\n\
+         - If a file path returns not-found once, list the parent directory (`Get-ChildItem <dir>` or `rg --files <dir>`) before retrying.\n\
+         - Never run multi-line `python -c \"...\"` in PowerShell (`$` and `\\\"` expand before Python sees them); create a script file with `write` and execute it instead, and check `<cmd> --help` instead of guessing flags.\n\
+         - Keep `edit` `before` anchors to 1-3 unique lines (or use `write` for short files); if `edit` reports no match, inspect the exact lines with `Get-Content '<path>' | Select-Object -Skip <start> -First <n>` before retrying.\n\
+         {rg_rules}",
+    )
+    .trim_end()
+    .to_string()
+}
+
+fn powershell_shell_tool_note() -> &'static str {
+    " PowerShell rules: use `$env:VAR=\"val\"; cmd` (never `VAR=val cmd`), quote paths with \
+     spaces (`& \"path\"` for executables) and prefer `/`, use `Get-Content -Head/-Tail` and \
+     `Select-Object -First/-Last/-Skip` instead of `head`/`tail`/`Get-Lines`, and write a script \
+     file with `write` instead of quote-heavy `-c` one-liners."
+}
+
 fn developer_instructions() -> String {
     developer_instructions_for(active_shell_dialect(), which::which("rg").is_ok())
 }
@@ -54,7 +88,7 @@ fn developer_instructions_for(dialect: ShellDialect, has_rg: bool) -> String {
             } else {
                 "prefer Select-String (via shell)"
             };
-            format!(
+            let base = format!(
                 indoc! {"
                     Use the developer extension to build software and operate a terminal.
 
@@ -70,6 +104,11 @@ fn developer_instructions_for(dialect: ShellDialect, has_rg: bool) -> String {
                     changes. Test and verify as appropriate.
                 "},
                 search_hint = search_hint,
+            );
+            format!(
+                "{}{}",
+                base.trim_end(),
+                powershell_turn_efficiency_section(has_rg)
             )
         }
         ShellDialect::Cmd => {
@@ -121,7 +160,8 @@ fn shell_tool_description(shell: &str, dialect: ShellDialect) -> String {
              first newline. Use `&` to chain (e.g. `echo a & echo b`) or set \
              GOOSE_SHELL=powershell for multi-line support."
         }
-        ShellDialect::PowerShell | ShellDialect::Posix => "",
+        ShellDialect::PowerShell => powershell_shell_tool_note(),
+        ShellDialect::Posix => "",
     };
     format!(
         "Execute a shell command in the current dir. Commands run under `{shell}` \
@@ -510,6 +550,43 @@ mod tests {
                 desc.contains("cmd.exe silently truncates"),
                 dialect == ShellDialect::Cmd
             );
+        }
+    }
+
+    #[test]
+    fn powershell_turn_efficiency_rules_emitted_only_for_powershell() {
+        for shell in ["pwsh", "PWSH", "powershell"] {
+            let dialect = ShellDialect::from_shell_name(shell);
+            assert_eq!(dialect, ShellDialect::PowerShell);
+
+            let with_rg = developer_instructions_for(dialect, true);
+            assert!(with_rg.contains("$env:VAR="), "{shell}");
+            assert!(with_rg.contains("Get-Lines"), "{shell}");
+            assert!(with_rg.contains("Never pass `-r` to `rg`"), "{shell}");
+            assert!(with_rg.contains("rg --files -g"), "{shell}");
+            assert!(with_rg.contains("rg -F"), "{shell}");
+            assert!(with_rg.contains("1-3 unique lines"), "{shell}");
+
+            let without_rg = developer_instructions_for(dialect, false);
+            assert!(without_rg.contains("$env:VAR="), "{shell}");
+            assert!(!without_rg.contains("Never pass `-r` to `rg`"), "{shell}");
+
+            let desc = shell_tool_description(shell, dialect);
+            assert!(desc.contains("$env:VAR="), "{shell}");
+            assert!(!desc.contains("cmd.exe silently truncates"), "{shell}");
+        }
+
+        for non_ps in ["bash", "sh", "zsh", "cmd"] {
+            let dialect = ShellDialect::from_shell_name(non_ps);
+            let inst = developer_instructions_for(dialect, true);
+            assert!(
+                !inst.contains("PowerShell & editing efficiency rules"),
+                "{non_ps}"
+            );
+            assert!(!inst.contains("Never pass `-r` to `rg`"), "{non_ps}");
+
+            let desc = shell_tool_description(non_ps, dialect);
+            assert!(!desc.contains("PowerShell rules:"), "{non_ps}");
         }
     }
 }
