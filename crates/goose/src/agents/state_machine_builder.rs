@@ -234,10 +234,20 @@ pub(crate) fn build_state_machine(
         tool_inspection_manager,
         context_limit,
     };
+    let compact_max_tokens = Config::global()
+        .get_param::<usize>("GOOSE_COMPACT_MAX_TOKENS")
+        .ok()
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(2048);
+    let strip_tools_inband = Config::global()
+        .get_param::<bool>("GOOSE_COMPACT_STRIP_TOOLS_INBAND")
+        .unwrap_or(false);
     let inference_provider = Arc::new(GooseInferenceProvider::new(provider));
     let inference = Arc::new(
         InferenceRunner::new(inference_provider, model_config)
-            .with_request_preparer(Arc::new(request_preparer)),
+            .with_request_preparer(Arc::new(request_preparer))
+            .with_compaction_overrides(Some(compact_max_tokens), strip_tools_inband),
     );
     let mut steps = Vec::new();
     if crate::agents::execute_commands::slash_commands_enabled() {
