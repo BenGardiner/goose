@@ -19,7 +19,9 @@ use rmcp::model::{
 };
 use schemars::{schema_for, JsonSchema};
 use serde_json::Value;
-use shell::{shell_display_name, ShellOutput, ShellParams, ShellTool};
+use shell::{
+    active_shell_dialect, shell_display_name, ShellDialect, ShellOutput, ShellParams, ShellTool,
+};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tree::{TreeParams, TreeTool};
@@ -40,23 +42,60 @@ pub struct DeveloperClient {
     image_tool: Arc<ImageTool>,
 }
 
-fn developer_instructions() -> &'static str {
-    if cfg!(windows) {
-        indoc! {"
-            Use the developer extension to build software and operate a terminal.
+fn developer_instructions() -> String {
+    developer_instructions_for(active_shell_dialect(), which::which("rg").is_ok())
+}
 
-            Make sure to use the tools *efficiently* - reading all the content you need in as few
-            iterations as possible and then making the requested edits or running commands. You are
-            responsible for managing your context window, and to minimize unnecessary turns which
-            cost the user money.
+fn developer_instructions_for(dialect: ShellDialect, has_rg: bool) -> String {
+    match dialect {
+        ShellDialect::PowerShell => {
+            let search_hint = if has_rg {
+                "prefer rg (which respects .gitignore) or Select-String (via shell)"
+            } else {
+                "prefer Select-String (via shell)"
+            };
+            format!(
+                indoc! {"
+                    Use the developer extension to build software and operate a terminal.
 
-            For editing software, prefer the flow of using tree to understand the codebase structure
-            and file sizes. When you need to search, prefer findstr or Select-String (via shell).
-            Then use type or Get-Content to gather the context you need, always reading before
-            editing. Use write and edit to efficiently make changes. Test and verify as appropriate.
-        "}
-    } else {
-        indoc! {"
+                    Make sure to use the tools *efficiently* - reading all the content you need in as few
+                    iterations as possible and then making the requested edits or running commands. You are
+                    responsible for managing your context window, and to minimize unnecessary turns which
+                    cost the user money.
+
+                    For editing software, prefer the flow of using tree to understand the codebase structure
+                    and file sizes. When you need to search, {search_hint}.
+                    Then use Get-Content (with Select-Object -Skip/-First for line ranges) to gather the
+                    context you need, always reading before editing. Use write and edit to efficiently make
+                    changes. Test and verify as appropriate.
+                "},
+                search_hint = search_hint,
+            )
+        }
+        ShellDialect::Cmd => {
+            let search_hint = if has_rg {
+                "prefer rg (which respects .gitignore) or findstr (via shell)"
+            } else {
+                "prefer findstr (via shell)"
+            };
+            format!(
+                indoc! {"
+                    Use the developer extension to build software and operate a terminal.
+
+                    Make sure to use the tools *efficiently* - reading all the content you need in as few
+                    iterations as possible and then making the requested edits or running commands. You are
+                    responsible for managing your context window, and to minimize unnecessary turns which
+                    cost the user money.
+
+                    For editing software, prefer the flow of using tree to understand the codebase structure
+                    and file sizes. When you need to search, {search_hint}.
+                    Then use type to gather the context you need, always reading before editing.
+                    Use write and edit to efficiently make changes. Test and verify as appropriate.
+                "},
+                search_hint = search_hint,
+            )
+        }
+        ShellDialect::Posix => indoc! {"
             Use the developer extension to build software and operate a terminal.
 
             Make sure to use the tools *efficiently* - reading all the content you need in as few
@@ -71,7 +110,26 @@ fn developer_instructions() -> &'static str {
 
             When running Python scripts or commands, always use `python3` instead of `python`.
         "}
+        .to_string(),
     }
+}
+
+fn shell_tool_description(shell: &str, dialect: ShellDialect) -> String {
+    let dialect_note = match dialect {
+        ShellDialect::Cmd => {
+            " Commands must be on a single line — cmd.exe silently truncates at the \
+             first newline. Use `&` to chain (e.g. `echo a & echo b`) or set \
+             GOOSE_SHELL=powershell for multi-line support."
+        }
+        ShellDialect::PowerShell | ShellDialect::Posix => "",
+    };
+    format!(
+        "Execute a shell command in the current dir. Commands run under `{shell}` \
+         (set GOOSE_SHELL to override) - write command strings in that shell's \
+         syntax.{dialect_note} Returns an object with stdout and stderr as separate \
+         fields. The output of each stream is limited to up to 2000 lines, and \
+         longer outputs will be saved to a temporary file.",
+    )
 }
 
 impl DeveloperClient {
@@ -134,20 +192,8 @@ impl DeveloperClient {
             )),
             {
                 let shell = shell_display_name();
-                let newline_note = if shell == "cmd" {
-                    " Commands must be on a single line — cmd.exe silently truncates at the \
-                     first newline. Use `&` to chain (e.g. `echo a & echo b`) or set \
-                     GOOSE_SHELL=powershell for multi-line support."
-                } else {
-                    ""
-                };
-                let description = format!(
-                    "Execute a shell command in the current dir. Commands run under `{shell}` \
-                     (set GOOSE_SHELL to override) - write command strings in that shell's \
-                     syntax.{newline_note} Returns an object with stdout and stderr as separate \
-                     fields. The output of each stream is limited to up to 2000 lines, and \
-                     longer outputs will be saved to a temporary file.",
-                );
+                let dialect = ShellDialect::from_shell_name(&shell);
+                let description = shell_tool_description(&shell, dialect);
                 Tool::new("shell".to_string(), description, Self::schema::<ShellParams>())
             }
             .with_output_schema::<ShellOutput>()
@@ -418,5 +464,51 @@ mod tests {
         let observed = std::fs::canonicalize(first_text(&result)).unwrap();
         let expected = std::fs::canonicalize(&cwd).unwrap();
         assert_eq!(observed, expected);
+    }
+
+    #[test]
+    fn developer_instructions_tailor_search_and_read_commands_per_dialect() {
+        for dialect in ShellDialect::ALL {
+            for has_rg in [true, false] {
+                let text = developer_instructions_for(dialect, has_rg);
+                match dialect {
+                    ShellDialect::PowerShell => {
+                        assert!(text.contains("Get-Content"));
+                        assert!(text.contains("Select-String"));
+                        assert!(!text.contains("findstr"));
+                        assert_eq!(text.contains("prefer rg"), has_rg);
+                    }
+                    ShellDialect::Cmd => {
+                        assert!(text.contains("findstr"));
+                        assert!(text.contains("use type"));
+                        assert!(!text.contains("Get-Content"));
+                        assert_eq!(text.contains("prefer rg"), has_rg);
+                    }
+                    ShellDialect::Posix => {
+                        assert!(text.contains("cat or sed"));
+                        assert!(text.contains("python3"));
+                        assert!(!text.contains("Get-Content"));
+                        assert!(!text.contains("findstr"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shell_tool_description_emits_cmd_newline_note_only_for_cmd() {
+        for dialect in ShellDialect::ALL {
+            let shell = match dialect {
+                ShellDialect::PowerShell => "pwsh",
+                ShellDialect::Cmd => "cmd",
+                ShellDialect::Posix => "bash",
+            };
+            let desc = shell_tool_description(shell, dialect);
+            assert!(desc.contains(&format!("`{shell}`")));
+            assert_eq!(
+                desc.contains("cmd.exe silently truncates"),
+                dialect == ShellDialect::Cmd
+            );
+        }
     }
 }
