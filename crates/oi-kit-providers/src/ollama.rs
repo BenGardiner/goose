@@ -501,6 +501,10 @@ impl Provider for OllamaProvider {
         &self.name
     }
 
+    fn endpoint_host(&self) -> Option<&str> {
+        Some(self.api_client.host())
+    }
+
     fn skip_canonical_filtering(&self) -> bool {
         self.skip_canonical_filtering
     }

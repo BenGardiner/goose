@@ -16,6 +16,7 @@
 pub mod format;
 pub mod model;
 pub mod provider;
+pub mod prune;
 pub mod structured;
 pub mod summarize;
 pub mod templates;
@@ -27,8 +28,12 @@ use oi_kit_provider_types::conversation::token_usage::ProviderUsage;
 pub use format::format_message_for_compacting;
 pub use model::{CompactionModel, ProviderModel, TokenEstimator};
 pub use provider::CompactingProvider;
+pub use prune::{
+    build_micro_compacted_conversation, build_micro_compacted_conversation_preserving_tail,
+    prune_messages_for_compaction, PruneConfig, PruneResult, PruneStats,
+};
 pub use structured::{FileActivity, StructuredSummary};
-pub use summarize::{summarize, summary_message, Summary};
+pub use summarize::{summarize, summarize_with_config, summary_message, Summary};
 pub use templates::Templates;
 
 pub const DEFAULT_COMPACTION_THRESHOLD: f64 = 0.8;
