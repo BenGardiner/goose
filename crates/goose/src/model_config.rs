@@ -56,6 +56,9 @@ pub async fn resolve_provider_and_model_config(
     if let Some(temperature) = recipe_settings.and_then(|s| s.temperature) {
         model_config = model_config.with_temperature(Some(temperature));
     }
+    if let Some(max_tokens) = recipe_settings.and_then(|s| s.max_tokens) {
+        model_config = model_config.with_max_tokens(Some(max_tokens));
+    }
     Ok((provider, model_config))
 }
 
@@ -418,5 +421,21 @@ mod canonical_vision_tests {
         let model = apply_canonical_limits("my-custom-provider", ModelConfig::new("some-model"));
 
         assert_eq!(model.supports_vision, None);
+    }
+
+    #[test]
+    fn apply_canonical_limits_caps_local_vision_model_max_tokens() {
+        for (provider, model_name, expected) in [
+            ("openai", "gemma-4-12B-it-qat", Some(4096)),
+            ("openai", "qwen2.5-vl-7b-instruct", Some(4096)),
+            ("ollama", "llama-3.2-11b-vision", Some(4096)),
+            ("openai", "Qwen3.8-35B-A3B-Distill", None),
+        ] {
+            let model = apply_canonical_limits(provider, ModelConfig::new(model_name));
+            assert_eq!(
+                model.max_tokens, expected,
+                "Failed for {provider}/{model_name}"
+            );
+        }
     }
 }

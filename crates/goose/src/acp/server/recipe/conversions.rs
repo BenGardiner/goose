@@ -108,6 +108,7 @@ impl From<RecipeSettingsDto> for Settings {
             goose_model: dto.goose_model,
             temperature: dto.temperature,
             max_turns: dto.max_turns,
+            max_tokens: dto.max_tokens,
         }
     }
 }
@@ -119,6 +120,7 @@ impl From<Settings> for RecipeSettingsDto {
             goose_model: settings.goose_model,
             temperature: settings.temperature,
             max_turns: settings.max_turns,
+            max_tokens: settings.max_tokens,
         }
     }
 }
@@ -532,6 +534,7 @@ mod tests {
                 goose_model: Some("gpt-5".to_string()),
                 temperature: Some(0.2),
                 max_turns: Some(4),
+                max_tokens: Some(2048),
             }),
             activities: Some(vec!["plan".to_string(), "build".to_string()]),
             author: Some(RecipeAuthorDto {
