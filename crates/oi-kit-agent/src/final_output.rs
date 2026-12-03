@@ -22,7 +22,8 @@ use crate::operation::{
 pub const FINAL_OUTPUT_TOOL_NAME: &str = "final_output";
 pub const FINAL_OUTPUT_SUCCESS_MESSAGE: &str = "Final output successfully collected.";
 pub const FINAL_OUTPUT_CONTINUATION_MESSAGE: &str =
-    "You MUST call the `final_output` tool NOW with the final output for the user.";
+    "You replied with text without calling a tool. If you still have work to do, invoke the \
+     required tool now; otherwise call the `final_output` tool with your final output for the user.";
 pub const FINAL_OUTPUT_NOT_ALONE_MESSAGE: &str =
     "final_output was not accepted because it was called together with other tools. \
      Read the results of those tools, then call final_output on its own.";
