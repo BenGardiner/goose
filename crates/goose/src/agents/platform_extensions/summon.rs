@@ -372,17 +372,18 @@ fn build_subagent_instructions(sources: &[SourceEntry]) -> String {
     }
 
     out.push_str(&format!(
-        "\n\nWhen to call a subagent (one of [{names}]):\n\
-         • `@<name>` in the user's message — always call that subagent.\n\
+        "\n\nWhen to `delegate()` to a subagent (one of [{names}]):\n\
+         • `@<name>` in the user's message — always `delegate()` to that subagent.\n\
          • The user mentions a subagent by name without `@` — infer from \
-         context whether they want it invoked, and if so, call it.\n\
+         context whether they want it run, and if so, `delegate()` to that subagent.\n\
          • The user's request strongly matches a subagent's description — \
-         call it.\n\n\
-         Calling a subagent normally means `delegate(source: \"<name>\", \
-         instructions: ...)`, which runs it as an isolated subagent and \
-         returns its result. Use `load(source: \"<name>\")` instead if you \
-         only want to read the subagent's instructions into your own \
-         context.",
+         `delegate()` to that subagent.\n\n\
+         Delegating to a subagent means invoking the `delegate` tool \
+         (`delegate(source: \"<name>\", instructions: ...)`), which runs it as \
+         an isolated subagent and returns its result. Never run `@<name>` or a \
+         subagent name as a shell command. Use `load(source: \"<name>\")` \
+         instead if you only want to read the subagent's instructions into your \
+         own context.",
     ));
 
     out
@@ -2513,6 +2514,32 @@ You review code."#;
             build_instructions_with_context("background info", ""),
             "# Reference Context\n\nbackground info"
         );
+    }
+
+    #[test]
+    fn test_build_subagent_instructions_uses_delegate_phrasing() {
+        assert_eq!(build_subagent_instructions(&[]), "");
+
+        let sources = vec![SourceEntry {
+            source_type: SourceType::Recipe,
+            name: "fast-coder".to_string(),
+            description: "Fast codebase scout".to_string(),
+            content: String::new(),
+            path: "fast-coder.yaml".to_string(),
+            global: true,
+            writable: false,
+            supporting_files: Vec::new(),
+            properties: HashMap::new(),
+        }];
+
+        let text = build_subagent_instructions(&sources);
+        assert!(text.contains("`delegate()` to that subagent"));
+        assert!(text.contains("delegate(source: \"<name>\", instructions: ...)"));
+        assert!(text.contains("Never run `@<name>` or a subagent name as a shell command"));
+        assert!(!text.contains("call that subagent"));
+        assert!(!text.contains("call it"));
+        assert!(!text.contains("When to call a subagent"));
+        assert!(!text.contains("Calling a subagent"));
     }
 
     #[test]
