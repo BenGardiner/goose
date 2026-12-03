@@ -1167,6 +1167,7 @@ mod tests {
             .await
     }
 
+    #[allow(dead_code)]
     fn oversized_context(event: HookEvent) -> HookContext {
         let filler = "x".repeat(1024 * 1024);
         HookContext::new(event, "s").with_tool(
@@ -1175,6 +1176,7 @@ mod tests {
         )
     }
 
+    #[allow(dead_code)]
     async fn run_chain_with(
         event: HookEvent,
         actions: Vec<Value>,

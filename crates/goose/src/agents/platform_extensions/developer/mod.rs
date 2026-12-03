@@ -297,6 +297,7 @@ mod tests {
         );
     }
 
+    #[allow(dead_code)]
     fn first_text(result: &CallToolResult) -> &str {
         match &result.content[0] {
             ContentBlock::Text(text) => &text.text,
