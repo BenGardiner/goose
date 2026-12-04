@@ -195,10 +195,17 @@ fn scan_recipes_from_dir(
             }
             Err(e) => {
                 // The working directory commonly contains project config like package.json
-                // and tsconfig.json, which parse as valid JSON but lack Recipe fields. In that
-                // case treat them as "not a recipe" rather than warning. Dedicated recipe
-                // directories still warn so a real recipe with a typo is not silently dropped.
-                if suppress_config_warnings && e.to_string().contains("missing field") {
+                // and tsconfig.json, which parse as valid JSON but lack Recipe fields.
+                // Also, markdown/YAML-commented files (e.g. `# Dossier: ...`) may be
+                // misread by serde as plain strings rather than structs.
+                // Treat those as "not a recipe" rather than warning.
+                // Dedicated recipe directories still warn so a real recipe with a typo
+                // is not silently dropped.
+                let is_config_error = suppress_config_warnings
+                    && (e.to_string().contains("missing field")
+                        || e.to_string().contains("invalid type: string")
+                        || e.to_string().contains("invalid type: str"));
+                if is_config_error {
                     continue;
                 }
                 warn!("Failed to parse recipe {}: {}", path.display(), e);
