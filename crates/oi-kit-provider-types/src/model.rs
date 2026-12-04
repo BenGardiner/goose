@@ -188,16 +188,24 @@ impl ModelConfig {
         config.with_canonical_vision_support(provider_name)
     }
 
+    /// Takes only the output limit, so a catalog identity cannot set
+    /// `reasoning`, which would switch the OpenAI request into its
+    /// reasoning-model shape.
+    pub fn with_canonical_output_limit(mut self, provider_name: &str) -> Self {
+        if self.max_tokens.is_none() {
+            if let Some(canonical) = self.canonical_model(provider_name) {
+                self.max_tokens = canonical_output_limit(&canonical);
+            }
+        }
+        self
+    }
+
     pub fn with_canonical_limits(mut self, provider_name: &str) -> Self {
         let canonical = self.canonical_model(provider_name);
 
         if let Some(canonical) = canonical {
             if self.max_tokens.is_none() {
-                self.max_tokens = canonical
-                    .limit
-                    .output
-                    .filter(|&output| output < canonical.limit.context)
-                    .map(|output| output as i32);
+                self.max_tokens = canonical_output_limit(&canonical);
             }
             if self.reasoning.is_none() {
                 self.reasoning = canonical.reasoning;
@@ -452,6 +460,54 @@ impl ModelConfig {
             .and_then(|s| s.parse::<ThinkingEffort>().ok())
     }
 
+    pub fn thinking_effort_levels(&self, provider_name: &str) -> Option<Vec<ThinkingEffort>> {
+        if provider_name == "zai" {
+            if let Some(levels) = self.zai_catalog_effort_levels() {
+                return Some(levels);
+            }
+        }
+        if self.is_glm_5_3_reasoning_model() || self.is_kimi_k3_reasoning_model() {
+            return Some(vec![
+                ThinkingEffort::Low,
+                ThinkingEffort::High,
+                ThinkingEffort::Max,
+            ]);
+        }
+        None
+    }
+
+    fn zai_catalog_effort_levels(&self) -> Option<Vec<ThinkingEffort>> {
+        let model = crate::canonical::maybe_get_canonical_model("zai", &self.model_name)?;
+        let mut levels: Vec<ThinkingEffort> = model
+            .reasoning_efforts?
+            .iter()
+            .filter_map(|effort| effort.parse().ok())
+            .collect();
+        if levels.is_empty() {
+            return None;
+        }
+        if model.reasoning_toggle {
+            levels.push(ThinkingEffort::Off);
+        }
+        levels.sort();
+        levels.dedup();
+        Some(levels)
+    }
+
+    pub fn closest_thinking_effort(
+        &self,
+        provider_name: &str,
+        effort: Option<ThinkingEffort>,
+    ) -> Option<ThinkingEffort> {
+        let levels = self.thinking_effort_levels(provider_name)?;
+        let requested = effort.unwrap_or(ThinkingEffort::Max);
+        levels
+            .iter()
+            .copied()
+            .find(|level| *level >= requested)
+            .or_else(|| levels.last().copied())
+    }
+
     pub fn with_prompt_cache_disabled(self) -> Self {
         self.with_merged_request_params(HashMap::from([(
             "disable_prompt_cache".to_string(),
@@ -513,6 +569,14 @@ impl ModelConfig {
             .and_then(|params| params.get(request_key))
             .and_then(|v| serde_json::from_value(v.clone()).ok())
     }
+}
+
+fn canonical_output_limit(canonical: &crate::canonical::CanonicalModel) -> Option<i32> {
+    canonical
+        .limit
+        .output
+        .filter(|&output| output < canonical.limit.context)
+        .map(|output| output as i32)
 }
 
 #[cfg(test)]

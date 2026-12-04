@@ -9,7 +9,7 @@ use crate::documents::{
 use crate::errors::ProviderError;
 use crate::images::{convert_image, ImageFormat};
 use crate::maybe_send::MaybeSend;
-use crate::mcp_utils::extract_text_from_resource;
+use crate::mcp_utils::{extract_text_from_resource, format_tool_result_error};
 use crate::model::ModelConfig;
 use crate::thinking::ThinkingEffort;
 use anyhow::{anyhow, Result};
@@ -88,7 +88,8 @@ impl AnthropicFormatOptions {
             .unwrap_or(self.preserve_unsigned_thinking)
             || preserve_thinking_context;
         let always_on = canonical_thinking_mode(provider_name, &model_config.model_name)
-            == Some(ThinkingMode::AlwaysOnAdaptive);
+            == Some(ThinkingMode::AlwaysOnAdaptive)
+            || zai_effort_to_send(provider_name, model_config).is_some();
         let thinking_disabled = !always_on
             && (model_config.reasoning == Some(false)
                 || model_config.thinking_effort() == Some(ThinkingEffort::Off));
@@ -171,6 +172,20 @@ fn provider_thinking_mode(provider_name: &str, model_name: &str) -> Option<Think
         return Some(ThinkingMode::AlwaysOnAdaptive);
     }
     None
+}
+
+fn zai_effort_to_send(provider_name: &str, model_config: &ModelConfig) -> Option<ThinkingEffort> {
+    if provider_name != "zai" {
+        return None;
+    }
+    let effort = if model_config.reasoning == Some(false) {
+        Some(ThinkingEffort::Off)
+    } else {
+        model_config.thinking_effort()
+    };
+    model_config
+        .closest_thinking_effort(provider_name, effort)
+        .filter(|level| *level != ThinkingEffort::Off)
 }
 
 /// Adaptive models run adaptive thinking when `thinking` is omitted, so turning
@@ -433,7 +448,7 @@ fn format_messages_with_options(
                             content.push(json!({
                                 TYPE_FIELD: TOOL_RESULT_TYPE,
                                 TOOL_USE_ID_FIELD: tool_response.id,
-                                CONTENT_FIELD: format!("Error: {}", tool_error),
+                                CONTENT_FIELD: format!("Error: {}", format_tool_result_error(tool_error)),
                                 IS_ERROR_FIELD: true
                             }));
                         }
@@ -845,26 +860,34 @@ fn apply_thinking_config(
     options: AnthropicFormatOptions,
 ) {
     let obj = payload.as_object_mut().unwrap();
-    match thinking_type_for_provider(provider_name, model_config) {
-        ThinkingType::Adaptive => {
-            obj.insert("thinking".to_string(), json!({"type": "adaptive"}));
-            let effort = adaptive_effort_wire(provider_name, model_config);
-            obj.insert("output_config".to_string(), json!({"effort": effort}));
-        }
-        ThinkingType::Enabled => {
-            let budget_tokens = thinking_budget_tokens(model_config)
-                .min(max_tokens.saturating_sub(MIN_ANSWER_TOKENS));
-            if budget_tokens >= MIN_ANSWER_TOKENS {
-                obj.insert(
-                    "thinking".to_string(),
-                    json!({
-                        "type": "enabled",
-                        "budget_tokens": budget_tokens
-                    }),
-                );
+    if let Some(level) = zai_effort_to_send(provider_name, model_config) {
+        obj.insert("thinking".to_string(), json!({"type": "enabled"}));
+        obj.insert(
+            "output_config".to_string(),
+            json!({"effort": level.to_string()}),
+        );
+    } else {
+        match thinking_type_for_provider(provider_name, model_config) {
+            ThinkingType::Adaptive => {
+                obj.insert("thinking".to_string(), json!({"type": "adaptive"}));
+                let effort = adaptive_effort_wire(provider_name, model_config);
+                obj.insert("output_config".to_string(), json!({"effort": effort}));
             }
+            ThinkingType::Enabled => {
+                let budget_tokens = thinking_budget_tokens(model_config)
+                    .min(max_tokens.saturating_sub(MIN_ANSWER_TOKENS));
+                if budget_tokens >= MIN_ANSWER_TOKENS {
+                    obj.insert(
+                        "thinking".to_string(),
+                        json!({
+                            "type": "enabled",
+                            "budget_tokens": budget_tokens
+                        }),
+                    );
+                }
+            }
+            ThinkingType::Disabled => {}
         }
-        ThinkingType::Disabled => {}
     }
 
     if options.preserve_thinking_context && !options.thinking_disabled {
@@ -890,8 +913,12 @@ fn apply_thinking_config(
         }
     }
 
+    let can_disable_thinking = model_config
+        .thinking_effort_levels(provider_name)
+        .is_some_and(|levels| levels.contains(&ThinkingEffort::Off));
     if !obj.contains_key("thinking")
-        && requires_explicit_thinking_disable(provider_name, &model_config.model_name)
+        && (can_disable_thinking
+            || requires_explicit_thinking_disable(provider_name, &model_config.model_name))
     {
         obj.insert("thinking".to_string(), json!({"type": "disabled"}));
     }
@@ -1076,6 +1103,7 @@ where
         let mut stop_reason: Option<String> = None;
         let mut message_stopped = false;
         let mut additional_data: Option<Map<String, Value>> = None;
+        let mut first_token_at = None;
 
         while let Some(line_result) = stream.next().await {
             let line = line_result?;
@@ -1099,6 +1127,10 @@ where
 
             let event: StreamingEvent = serde_json::from_str(data_part)
                 .map_err(ProviderError::stream_decode_error)?;
+
+            if matches!(event.event_type.as_str(), EVENT_CONTENT_BLOCK_START | EVENT_CONTENT_BLOCK_DELTA) {
+                first_token_at.get_or_insert_with(chrono::Utc::now);
+            }
 
             match event.event_type.as_str() {
                 "error" => {
@@ -1299,7 +1331,8 @@ where
                             let category = str_field("category");
                             // The refusal delta carries the request's usage;
                             // flush it so refused turns are still accounted.
-                            if let Some(mut usage) = final_usage.take() {
+                            if let Some(usage) = final_usage.take() {
+                                let mut usage = usage.with_first_token_at(first_token_at);
                                 usage.finish_reasons = Some(vec![STOP_REASON_REFUSAL.to_string()]);
                                 usage.response_id = message_id.clone();
                                 usage.additional_data = additional_data.clone();
@@ -1386,7 +1419,8 @@ where
             yield (Some(message), None);
         }
 
-        if let Some(mut usage) = final_usage {
+        if let Some(usage) = final_usage {
+            let mut usage = usage.with_first_token_at(first_token_at);
             if let Some(reason) = stop_reason {
                 usage.finish_reasons = Some(vec![reason]);
             }
@@ -1470,6 +1504,7 @@ mod document_tests {
 mod tests {
     use super::*;
     use crate::conversation::message::{Message, MessageContent};
+    use crate::formats::test_support::first_content_window;
     use crate::model::ModelConfig;
     use rmcp::object;
     use serde_json::json;
@@ -2774,6 +2809,23 @@ mod tests {
         );
         assert_eq!(parts.text, vec!["Let me search for that."]);
         assert_eq!(parts.tool_calls, vec!["search"]);
+    }
+
+    #[tokio::test]
+    async fn test_streaming_reports_first_content_time_for_tool_call() {
+        let events = [
+            r#"data: {"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[],"model":"claude-opus-4-6","usage":{"input_tokens":10,"output_tokens":0}}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"shell","input":{}}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\": \"ls\"}"}}"#,
+            r#"data: {"type":"content_block_stop","index":0}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ]
+        .join("\n");
+
+        first_content_window(&events, 1, response_to_streaming_message)
+            .await
+            .assert_reported_at_first_content();
     }
 
     async fn collect_stream_results(
