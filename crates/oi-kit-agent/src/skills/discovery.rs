@@ -61,7 +61,12 @@ fn parse_skill_content(
         Ok(Some(parsed)) => parsed,
         Ok(None) => return None,
         Err(e) => {
-            warn!("Failed to parse skill frontmatter: {}", e);
+            let msg = e.to_string();
+            if msg.contains("invalid type: string") || msg.contains("invalid type: str") {
+                tracing::debug!("Skipping non-frontmatter YAML in {}: {}", path.display(), msg);
+            } else {
+                warn!("Failed to parse skill frontmatter: {}", e);
+            }
             return None;
         }
     };
